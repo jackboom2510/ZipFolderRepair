@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Manifest>
+  <ID>upper_levels</ID>
+  <Name>上层区 Upper Levels：可能是DLC</Name>
+  <Author>Mr.K</Author>
+  <ModVersion>0.9.41.1</ModVersion>
+  <Description>把你的当铺开进空间站上层区——更高的房租与客单价，以及全新的上层派系与职业线。
+
+【已开放职业（7 / 8）】
+· 上层区新店主 / 器官贩子 / 开箱狂人 / 共和国海军承包商 / 香水人 / 拍卖行主理人 / 中间客（其余 1 个开发中）
+
+【核心内容】
+· 上层区生态：第一幕主线、纯上层区客群、专属职业特性与分页、五方派系常客、凯·王尔德人脉与善后人、兰斯地下拍卖会、夜间外出与百万退休结局
+· 店铺装修：黑金 / 霓虹 / 复古 3 套主题与赛博界面，可在「设置 → 上层区」自由开关或仅用于原版开局
+
+【使用与兼容】
+· 主菜单开启「上层区模式」后新开存档生效；关闭模式不影响原版
+· 适配游戏版本 0.46D（如启动或切界面闪退，可先在设置开启「使用原版界面」排查；反馈 Q 群：1132532956）
+
+---
+Open your pawnshop in the Upper Levels: 7 playable professions (Newcomer, Organ Dealer, Crate Hunter, Republic Navy Contractor, Perfumer, Auctioneer, Broker; 1 more coming soon), 300+ items &amp; machines, Lanze Underground Auction, profession trait tabs, 5 factions, Kai Wild's network, night trips, and 3 shop themes.
+Toggle Upper Levels Mode in the main menu for new runs. Built for game v0.46D.</Description>
+  <GameVersions>
+    <Version>0.46D</Version>
+  </GameVersions>
+  <Prerequisites />
+  <Assemblies>
+    <Assembly>UpperLevels.dll</Assembly>
+  </Assemblies>
+  <Capabilities />
+</Manifest>
