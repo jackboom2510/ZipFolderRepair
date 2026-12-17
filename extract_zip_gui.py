@@ -370,6 +370,18 @@ def scan_local_mod_directories(mods_root: Path) -> list[dict]:
     return results
 
 
+def sortable_column_key(value: str, column: str):
+    """Natural, case-insensitive key used by clickable Treeview headers."""
+    text = str(value or "").strip()
+    if column in {"current_version", "latest_version", "mod_version"}:
+        pieces = re.findall(r"\d+|[A-Za-z]+", text)
+        if any(piece.isdigit() for piece in pieces):
+            return (0, tuple((0, int(piece)) if piece.isdigit() else (1, piece.casefold()) for piece in pieces))
+    if column in {"steam_item_id", "manifest_id"} and text.isdigit():
+        return (0, int(text))
+    return (1, text.casefold())
+
+
 def compare_mod_versions(current: str | None, latest: str | None) -> str:
     """Compare numeric version components; latest remains Unknown without a source."""
     if not current or not latest or latest.casefold() == "unknown":
@@ -449,6 +461,24 @@ def read_mod_log(log_path: Path | None = None) -> list[dict]:
     return records
 
 
+def format_local_datetime(value) -> str:
+    """Render an ISO timestamp as local time in Steam-like DD/MM @ hh:mm am/pm format."""
+    if value is None or value == "":
+        return "Unknown"
+    try:
+        if isinstance(value, (int, float)):
+            parsed = datetime.fromtimestamp(value, timezone.utc)
+        else:
+            text = str(value).strip()
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        local = parsed.astimezone()
+        hour = local.strftime("%I").lstrip("0") or "12"
+        meridiem = "am" if local.hour < 12 else "pm"
+        return f"{local.strftime('%d/%m')} @ {hour}:{local.strftime('%M')} {meridiem}"
+    except (TypeError, ValueError, OverflowError, OSError):
+        return str(value)
+
+
 class ZipExtractorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -459,6 +489,8 @@ class ZipExtractorApp:
         self.archive_paths: list[Path] = []
         self.log_path = get_log_path()
         self._dashboard_signature = None
+        self._tree_sort_state: dict[object, tuple[str, bool]] = {}
+        self._tree_heading_texts: dict[object, dict[str, str]] = {}
         self.current_mods_root: Path | None = None
 
         self.mods_root_var = tk.StringVar()
@@ -561,6 +593,51 @@ class ZipExtractorApp:
         if self.current_mods_root and self.current_mods_root.is_dir():
             self._scan_local_mods()
 
+    def _make_tree_sortable(self, tree, columns) -> None:
+        self._tree_heading_texts[tree] = {
+            column: tree.heading(column, "text") for column in columns
+        }
+        for column in columns:
+            tree.heading(
+                column,
+                command=lambda target=tree, key=column: self._on_tree_heading(target, key),
+            )
+
+    def _on_tree_heading(self, tree, column: str) -> None:
+        previous = self._tree_sort_state.get(tree)
+        reverse = not previous[1] if previous and previous[0] == column else False
+        self._tree_sort_state[tree] = (column, reverse)
+        for key, label in self._tree_heading_texts.get(tree, {}).items():
+            suffix = " ↓" if reverse else " ↑" if key == column else ""
+            # Reset non-active headings, and show sort direction on the active one.
+            if key != column:
+                suffix = ""
+            tree.heading(key, text=f"{label}{suffix}")
+        self._sort_treeview(tree, column, reverse)
+
+    @staticmethod
+    def _sort_treeview(tree, column: str, reverse: bool = False) -> None:
+        unknown_values = {"", "unknown", "none", "n/a", "-"}
+        known_items = []
+        unknown_items = []
+        for item in tree.get_children(""):
+            value = str(tree.set(item, column) or "").strip()
+            if value.casefold() in unknown_values:
+                unknown_items.append(item)
+            else:
+                known_items.append(item)
+        known_items.sort(
+            key=lambda item: sortable_column_key(tree.set(item, column), column),
+            reverse=reverse,
+        )
+        for index, item in enumerate(known_items + unknown_items):
+            tree.move(item, "", index)
+
+    def _reapply_tree_sort(self, tree) -> None:
+        state = self._tree_sort_state.get(tree)
+        if state:
+            self._sort_treeview(tree, state[0], state[1])
+
     def _build_dashboard(self, parent) -> None:
         header = ttk.Frame(parent)
         header.pack(fill=X, pady=(0, 8))
@@ -576,7 +653,7 @@ class ZipExtractorApp:
         ).pack(side="right")
         ttk.Label(
             parent,
-            text="Latest version hiện là Unknown nếu chưa có nguồn version mới; Steam chỉ cung cấp thời điểm cập nhật Workshop.",
+            text="Latest version hiện là Unknown nếu chưa có nguồn version mới; thời gian hiển thị theo giờ địa phương kèm UTC offset.",
             wraplength=940,
         ).pack(anchor="w", pady=(0, 6))
 
@@ -610,6 +687,7 @@ class ZipExtractorApp:
         for column, (title, width) in headings.items():
             self.dashboard_tree.heading(column, text=title)
             self.dashboard_tree.column(column, width=width, minwidth=75, stretch=False)
+        self._make_tree_sortable(self.dashboard_tree, columns)
         tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.dashboard_tree.yview)
         tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.dashboard_tree.xview)
         self.dashboard_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
@@ -687,25 +765,26 @@ class ZipExtractorApp:
                 record.get("author") or "Unknown",
                 record.get("steam_item_id") or "Unknown",
                 record.get("manifest_mod_id") or "Unknown",
-                record.get("last_downloaded_at") or "Unknown",
+                format_local_datetime(record.get("last_downloaded_at")),
                 record.get("current_version") or "Unknown",
                 record.get("latest_version") or "Unknown",
                 status,
-                record.get("steam_updated_at") or "Unknown",
+                format_local_datetime(record.get("steam_updated_at")),
             )
             self.dashboard_tree.insert("", END, values=values, tags=(tag,))
+        self._reapply_tree_sort(self.dashboard_tree)
 
         self.dashboard_log_text.configure(state="normal")
         self.dashboard_log_text.delete("1.0", END)
         for record in records[-200:]:
             line = (
-                f"{record.get('last_downloaded_at') or '?'} | "
+                f"{format_local_datetime(record.get('last_downloaded_at'))} | "
                 f"{record.get('name') or 'Unknown'} by {record.get('author') or 'Unknown'} | "
                 f"Workshop {record.get('steam_item_id') or 'Unknown'} | "
                 f"version {record.get('current_version') or 'Unknown'} → "
                 f"{record.get('latest_version') or 'Unknown'} "
                 f"[{record.get('version_status') or 'Unknown'}] | "
-                f"Steam updated {record.get('steam_updated_at') or 'Unknown'}"
+                f"Steam updated {format_local_datetime(record.get('steam_updated_at'))}"
             )
             if record.get("manifest_error"):
                 line += f" | {record['manifest_error']}"
@@ -761,6 +840,7 @@ class ZipExtractorApp:
         for column, (label, width) in definitions.items():
             self.local_mod_tree.heading(column, text=label)
             self.local_mod_tree.column(column, width=width, minwidth=90, stretch=False)
+        self._make_tree_sortable(self.local_mod_tree, columns)
         tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.local_mod_tree.yview)
         tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.local_mod_tree.xview)
         self.local_mod_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
@@ -835,6 +915,7 @@ class ZipExtractorApp:
                 status,
             )
             self.local_mod_tree.insert("", END, values=values, tags=(tag,) if tag else ())
+        self._reapply_tree_sort(self.local_mod_tree)
 
         manifest_count = sum(1 for row in rows if row["has_manifest"])
         self.local_mod_status_var.set(
