@@ -47,6 +47,7 @@ class ExtractionJob:
     mod_title: str | None = None
     steam_metadata: dict = field(default_factory=dict)
     replace_existing: bool = False
+    archive_rename_to: Path | None = None
 
 
 def fetch_steam_workshop_details(workshop_id: str) -> dict:
@@ -124,22 +125,49 @@ def safe_folder_name(title: str, fallback: str) -> str:
     return title
 
 
+def rename_file_without_overwrite(source: Path, target: Path) -> None:
+    """Rename a file without ever replacing an existing path."""
+    if os.path.lexists(target):
+        raise FileExistsError(target)
+    if os.name == "nt":
+        # Windows os.rename already refuses to replace an existing destination.
+        source.rename(target)
+        return
+
+    # On POSIX, Path.rename replaces an existing destination. A hard link is
+    # created atomically without replacement, then the original name is removed.
+    os.link(source, target)
+    try:
+        source.unlink()
+    except OSError:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def prepare_extraction_jobs(
     archive_paths: list[Path],
     output_root: Path,
     use_steam_title: bool,
     progress=None,
+    rename_archives: bool = False,
 ) -> list[ExtractionJob]:
     """Build one non-colliding output folder per archive."""
     metadata_cache: dict[str, dict] = {}
     used_names: set[str] = set()
     jobs: list[ExtractionJob] = []
+    reserved_archive_paths = {
+        os.path.normcase(str(path.resolve())).casefold() for path in archive_paths
+    }
 
     for index, archive in enumerate(archive_paths, start=1):
         workshop_id = archive.stem if re.fullmatch(r"\d+", archive.stem) else None
-        if use_steam_title and workshop_id is None:
+        if (use_steam_title or rename_archives) and workshop_id is None:
+            action = "đổi tên file ZIP" if rename_archives else "đặt tên folder theo Steam"
             raise ValueError(
-                f"Tên ZIP '{archive.name}' không phải Workshop ID dạng số."
+                f"Không thể {action}: tên ZIP '{archive.name}' không phải Workshop ID dạng số."
             )
 
         metadata: dict = {}
@@ -170,7 +198,34 @@ def prepare_extraction_jobs(
             candidate = f"{base_name} ({suffix})"
             suffix += 1
         used_names.add(candidate.casefold())
-        jobs.append(ExtractionJob(archive, output_root / candidate, title, metadata))
+
+        archive_rename_to = None
+        if rename_archives:
+            if not title:
+                raise RuntimeError(
+                    metadata.get("lookup_error")
+                    or f"Không có tên Steam để đổi tên ZIP {archive.name}."
+                )
+            renamed_stem = safe_folder_name(title, workshop_id or archive.stem)
+            archive_rename_to = archive.with_name(f"{renamed_stem}.zip")
+            rename_key = os.path.normcase(str(archive_rename_to.resolve())).casefold()
+            current_key = os.path.normcase(str(archive.resolve())).casefold()
+            if rename_key == current_key:
+                archive_rename_to = None
+            else:
+                suffix = 2
+                while rename_key in reserved_archive_paths or archive_rename_to.exists():
+                    archive_rename_to = archive.with_name(f"{renamed_stem} ({suffix}).zip")
+                    rename_key = os.path.normcase(str(archive_rename_to.resolve())).casefold()
+                    suffix += 1
+                reserved_archive_paths.add(rename_key)
+
+        jobs.append(
+            ExtractionJob(
+                archive, output_root / candidate, title, metadata,
+                archive_rename_to=archive_rename_to,
+            )
+        )
 
     return jobs
 
@@ -505,6 +560,7 @@ class ZipExtractorApp:
                     break
         self.destination_var = tk.StringVar()
         self.use_steam_title_var = tk.BooleanVar(value=False)
+        self.rename_zip_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Chọn file ZIP để bắt đầu.")
         self.progress_var = tk.DoubleVar(value=0)
 
@@ -568,12 +624,19 @@ class ZipExtractorApp:
             text="Đặt tên folder theo tên mod trên Steam Workshop",
             variable=self.use_steam_title_var,
         ).pack(anchor="w", pady=(8, 2))
+        ttk.Checkbutton(
+            outer,
+            text="Đổi tên file .zip gốc theo tên mod được phát hiện",
+            variable=self.rename_zip_var,
+        ).pack(anchor="w", pady=(2, 2))
         ttk.Label(
             outer,
             text=(
                 "Workshop ID lấy từ tên ZIP dạng 123456789.zip. Cần internet để đọc tên và "
                 "thời điểm cập nhật trên Steam; mỗi ZIP được đặt trong folder riêng dưới Mods. "
-                "Chọn thư mục mẹ Mods cho từng batch."
+                "Khi bật đổi tên ZIP, file gốc được đổi tên sau khi giải nén thành công; "
+                "nếu tên đã tồn tại, ứng dụng tự thêm số để không ghi đè. Chọn thư mục mẹ Mods "
+                "cho từng batch."
             ),
             wraplength=700,
         ).pack(anchor="w", padx=(4, 0))
@@ -1004,13 +1067,15 @@ class ZipExtractorApp:
             return
 
         use_steam_title = self.use_steam_title_var.get()
-        if use_steam_title:
+        rename_archives = self.rename_zip_var.get()
+        if use_steam_title or rename_archives:
             invalid = [path.name for path in archives if not re.fullmatch(r"\d+", path.stem)]
             if invalid:
                 messagebox.showerror(
                     "Không nhận diện được Workshop ID",
-                    "Khi bật tên Steam, tên từng ZIP phải là ID số, ví dụ "
-                    f"3830180473.zip. File không hợp lệ: {invalid[0]}",
+                    "Đặt tên folder theo Steam hoặc đổi tên ZIP yêu cầu tên từng ZIP "
+                    "là ID số, ví dụ 3830180473.zip. "
+                    f"File không hợp lệ: {invalid[0]}",
                     parent=self.root,
                 )
                 return
@@ -1024,20 +1089,25 @@ class ZipExtractorApp:
         self.status_var.set(f"Đang chuẩn bị {len(archives)} ZIP…")
         worker = threading.Thread(
             target=self._prepare_worker,
-            args=(archives, output_root, use_steam_title),
+            args=(archives, output_root, use_steam_title, rename_archives),
             daemon=True,
         )
         worker.start()
 
     def _prepare_worker(
-        self, archives: list[Path], output_root: Path, use_steam_title: bool
+        self,
+        archives: list[Path],
+        output_root: Path,
+        use_steam_title: bool,
+        rename_archives: bool,
     ) -> None:
         try:
             def report(index: int, count: int, archive_name: str) -> None:
                 self.events.put(("prepare_progress", index, count, archive_name))
 
             jobs = prepare_extraction_jobs(
-                archives, output_root, use_steam_title, report
+                archives, output_root, use_steam_title, report,
+                rename_archives=rename_archives,
             )
             self.events.put(("prepared", jobs))
         except Exception as exc:
@@ -1148,6 +1218,7 @@ class ZipExtractorApp:
     def _worker_batch(self, jobs: list[ExtractionJob]) -> None:
         total_files = 0
         total_bytes = 0
+        renamed_archives: list[tuple[str, str]] = []
         try:
             for archive_index, job in enumerate(jobs, start=1):
                 self.events.put((
@@ -1185,8 +1256,23 @@ class ZipExtractorApp:
                         "warning",
                         f"Đã giải nén {job.archive.name} nhưng không ghi được log: {exc}",
                     ))
+
+                if job.archive_rename_to is not None:
+                    try:
+                        old_name = job.archive.name
+                        rename_file_without_overwrite(job.archive, job.archive_rename_to)
+                        renamed_archives.append((old_name, job.archive_rename_to.name))
+                    except OSError as exc:
+                        self.events.put((
+                            "warning",
+                            f"Đã giải nén {job.archive.name} nhưng không đổi được tên ZIP "
+                            f"thành {job.archive_rename_to.name}: {exc}",
+                        ))
             destinations = [str(job.destination) for job in jobs]
-            self.events.put(("success", len(jobs), total_files, total_bytes, destinations))
+            self.events.put((
+                "success", len(jobs), total_files, total_bytes, destinations,
+                renamed_archives,
+            ))
         except Exception as exc:
             self.events.put(("error", str(exc), traceback.format_exc()))
 
@@ -1236,7 +1322,7 @@ class ZipExtractorApp:
                         f"{byte_done:,}/{byte_total:,} byte"
                     )
                 elif kind == "success":
-                    _, archives_done, files, total_bytes, destinations = event
+                    _, archives_done, files, total_bytes, destinations, renamed_archives = event
                     self._finish()
                     self.destination_var.set("")
                     self._refresh_dashboard(force=True)
@@ -1248,6 +1334,14 @@ class ZipExtractorApp:
                     preview = "\n".join(destinations[:8])
                     if len(destinations) > 8:
                         preview += f"\n… và {len(destinations) - 8} folder khác"
+                    if renamed_archives:
+                        renamed_preview = "\n".join(
+                            f"{old_name} → {new_name}"
+                            for old_name, new_name in renamed_archives[:8]
+                        )
+                        if len(renamed_archives) > 8:
+                            renamed_preview += f"\n… và {len(renamed_archives) - 8} ZIP khác"
+                        preview += f"\n\nFile ZIP đã đổi tên:\n{renamed_preview}"
                     messagebox.showinfo(
                         "Giải nén hoàn tất",
                         f"Đã giải nén {archives_done} ZIP ({files} file) vào:\n\n{preview}",
