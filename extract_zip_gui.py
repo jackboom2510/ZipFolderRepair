@@ -206,18 +206,20 @@ def prepare_extraction_jobs(
     progress=None,
     rename_archives: bool = False,
     use_manifest_name: bool = False,
+    use_smart_name: bool = False,
 ) -> list[ExtractionJob]:
-    """Build one non-colliding output folder per archive."""
+    """Build one output folder per archive using the requested naming policy."""
     metadata_cache: dict[str, dict] = {}
     used_names: set[str] = set()
     jobs: list[ExtractionJob] = []
     reserved_archive_paths = {
         os.path.normcase(str(path.resolve())).casefold() for path in archive_paths
     }
-    if use_steam_title and use_manifest_name:
+    enabled_modes = sum((use_steam_title, use_manifest_name, use_smart_name))
+    if enabled_modes > 1:
         raise ValueError("Chỉ có thể chọn một nguồn tên folder.")
-    if rename_archives and not (use_steam_title or use_manifest_name):
-        raise ValueError("Hãy chọn tên Steam hoặc manifest để đổi tên ZIP gốc.")
+    if rename_archives and not enabled_modes:
+        raise ValueError("Hãy chọn chế độ tên Steam, tự động hoặc manifest để đổi tên ZIP.")
 
     for index, archive in enumerate(archive_paths, start=1):
         workshop_id = archive.stem if re.fullmatch(r"\d+", archive.stem) else None
@@ -247,19 +249,25 @@ def prepare_extraction_jobs(
                     or f"Không có tên Steam cho Workshop ID {workshop_id}."
                 )
             base_name = safe_workshop_name(title, workshop_id or archive.stem)
-        elif use_manifest_name:
+            resolved_name = title
+        elif use_smart_name and workshop_id and title:
+            base_name = safe_workshop_name(title, workshop_id)
+            resolved_name = title
+        elif use_manifest_name or use_smart_name:
             manifest_name, _manifest_error = manifest_name_from_archive(archive)
             if manifest_name:
-                resolved_name = manifest_name
                 base_name = safe_folder_name(manifest_name, archive.stem)
+                resolved_name = manifest_name
             else:
-                # Manifest naming is the default, but an absent/broken Name
-                # should not block extraction: fall back to the ZIP stem.
-                resolved_name = archive.stem
+                # Smart/manifest modes fall back to the original ZIP stem when
+                # there is no usable manifest Name.
                 base_name = safe_folder_name(archive.stem, archive.stem)
+                resolved_name = archive.stem
         else:
             base_name = safe_folder_name(archive.stem, archive.stem)
+            resolved_name = archive.stem
 
+        archive_name_stem = base_name
         candidate = base_name
         suffix = 2
         while candidate.casefold() in used_names:
@@ -269,18 +277,7 @@ def prepare_extraction_jobs(
 
         archive_rename_to = None
         if rename_archives:
-            if use_steam_title:
-                if not title:
-                    raise RuntimeError(
-                        metadata.get("lookup_error")
-                        or f"Không có tên Steam để đổi tên ZIP {archive.name}."
-                    )
-                renamed_stem = safe_workshop_name(title, workshop_id or archive.stem)
-            else:
-                renamed_stem = safe_folder_name(
-                    manifest_name or archive.stem, archive.stem
-                )
-            archive_rename_to = archive.with_name(f"{renamed_stem}.zip")
+            archive_rename_to = archive.with_name(f"{archive_name_stem}.zip")
             rename_key = os.path.normcase(str(archive_rename_to.resolve())).casefold()
             current_key = os.path.normcase(str(archive.resolve())).casefold()
             if rename_key == current_key:
@@ -288,7 +285,9 @@ def prepare_extraction_jobs(
             else:
                 suffix = 2
                 while rename_key in reserved_archive_paths or archive_rename_to.exists():
-                    archive_rename_to = archive.with_name(f"{renamed_stem} ({suffix}).zip")
+                    archive_rename_to = archive.with_name(
+                        f"{archive_name_stem} ({suffix}).zip"
+                    )
                     rename_key = os.path.normcase(str(archive_rename_to.resolve())).casefold()
                     suffix += 1
                 reserved_archive_paths.add(rename_key)
@@ -892,13 +891,13 @@ class ZipExtractorApp:
         if not destination and self.current_mods_root:
             destination = str(self.current_mods_root)
         self.destination_var = tk.StringVar(value=destination)
-        saved_mode = self.app_config.get("folder_name_mode", "manifest")
-        if saved_mode not in {"manifest", "steam", "archive"}:
-            saved_mode = "manifest"
+        saved_mode = self.app_config.get("folder_name_mode", "smart")
+        if saved_mode not in {"smart", "manifest", "steam", "archive"}:
+            saved_mode = "smart"
         self.folder_name_mode_var = tk.StringVar(value=saved_mode)
         self.rename_zip_var = tk.BooleanVar(
             value=bool(self.app_config.get("rename_zip", False))
-            and saved_mode in {"manifest", "steam"}
+            and saved_mode in {"smart", "manifest", "steam"}
         )
         self.status_var = tk.StringVar(value="Chọn file ZIP để bắt đầu.")
         self.progress_var = tk.DoubleVar(value=0)
@@ -1047,11 +1046,12 @@ class ZipExtractorApp:
         self._configure_theme()
         self.root.title("ZipFolderRepair")
         self.root.geometry(self._saved_geometry or "1180x800")
-        self.root.minsize(1080, 720)
+        self.root.minsize(900, 640)
 
         shell = tk.Frame(self.root, bg=self.colors["app"])
         shell.pack(fill=BOTH, expand=True)
         sidebar = tk.Frame(shell, bg=self.colors["sidebar"], width=220)
+        self.sidebar = sidebar
         sidebar.pack(side=LEFT, fill="y")
         sidebar.pack_propagate(False)
         main = tk.Frame(shell, bg=self.colors["app"])
@@ -1105,6 +1105,7 @@ class ZipExtractorApp:
         ).pack(side="bottom", fill=X, padx=10, pady=(0, 8))
 
         header = tk.Frame(main, bg=self.colors["app"])
+        self.main_header = header
         header.pack(fill=X, padx=30, pady=(24, 14))
         self.page_title = tk.Label(
             header, text="", bg=self.colors["app"], fg=self.colors["text"],
@@ -1195,12 +1196,15 @@ class ZipExtractorApp:
         )
         self.name_mode_buttons: dict[str, dict[str, object]] = {}
         mode_specs = (
-            ("manifest", "Manifest", "Ưu tiên tên mod trong manifest.xml."),
-            ("steam", "Steam Workshop", "Tra theo ID và kèm ID số."),
-            ("archive", "Tên file ZIP", "Dùng tên ZIP, không thêm hậu tố."),
+            ("smart", "Tự động", "Steam ID → manifest → tên ZIP."),
+            ("steam", "Steam Workshop", "Tra ID, kèm số ID vào tên."),
+            ("manifest", "Manifest", "Dùng Name trong manifest.xml."),
+            ("archive", "Tên file ZIP", "Dùng nguyên tên ZIP."),
         )
         mode_row = ttk.Frame(name_options, style="Card.TFrame")
         mode_row.pack(fill=X, pady=(0, 10))
+        self.mode_row = mode_row
+        self._mode_grid_columns = None
         for index, (mode, title, detail) in enumerate(mode_specs):
             mode_row.columnconfigure(index, weight=1, uniform="name-mode")
             panel = RoundedPanel(
@@ -1227,6 +1231,8 @@ class ZipExtractorApp:
                     "<Button-1>",
                     lambda _event, selected=mode: self._select_folder_name_mode(selected),
                 )
+        mode_row.bind("<Configure>", self._on_name_mode_resize)
+        self._layout_name_mode_cards(900)
         toggle_row = tk.Frame(name_options, bg=self.colors["surface"])
         toggle_row.pack(fill=X)
         self.rename_zip_toggle = tk.Canvas(
@@ -1274,7 +1280,26 @@ class ZipExtractorApp:
         self._update_rename_zip_state()
         if self.current_mods_root and self.current_mods_root.is_dir():
             self._scan_local_mods()
+        self._last_compact_layout = None
+        self.root.bind("<Configure>", self._on_window_resize, add="+")
         self._show_page("extract")
+
+    def _on_window_resize(self, event) -> None:
+        if event.widget is not self.root or event.width <= 0:
+            return
+        compact = event.width < 1160
+        if compact == self._last_compact_layout:
+            return
+        self._last_compact_layout = compact
+        self.sidebar.configure(width=184 if compact else 220)
+        self.main_header.pack_configure(
+            padx=18 if compact else 30,
+            pady=(18, 12) if compact else (24, 14),
+        )
+        self.page_host.pack_configure(
+            padx=18 if compact else 30,
+            pady=(0, 18) if compact else (0, 24),
+        )
 
     def _show_page(self, page_key: str) -> None:
         page_data = {
@@ -1296,6 +1321,27 @@ class ZipExtractorApp:
                 font=("Segoe UI", 10, "bold" if active else "normal"),
             )
 
+    def _on_name_mode_resize(self, event) -> None:
+        self._layout_name_mode_cards(event.width)
+
+    def _layout_name_mode_cards(self, width: int) -> None:
+        columns = 4 if width >= 780 else 2
+        specs = list(self.name_mode_buttons.items())
+        for column in range(4):
+            if column < columns:
+                self.mode_row.columnconfigure(column, weight=1, uniform="name-mode")
+            else:
+                self.mode_row.columnconfigure(column, weight=0)
+        for index, (_mode, widgets) in enumerate(specs):
+            panel = widgets["panel"]
+            target_row, target_column = divmod(index, columns)
+            if self._mode_grid_columns != columns:
+                panel.grid_configure(row=target_row, column=target_column)
+            widgets["detail"].configure(
+                wraplength=max(125, width // columns - 48)
+            )
+        self._mode_grid_columns = columns
+
     def _refresh_name_mode_cards(self) -> None:
         for mode, widgets in self.name_mode_buttons.items():
             selected = self.folder_name_mode_var.get() == mode
@@ -1313,7 +1359,7 @@ class ZipExtractorApp:
         self._queue_config_save()
 
     def _toggle_rename_zip(self) -> None:
-        if self.folder_name_mode_var.get() not in {"steam", "manifest"}:
+        if self.folder_name_mode_var.get() not in {"smart", "steam", "manifest"}:
             return
         self.rename_zip_var.set(not self.rename_zip_var.get())
         self._draw_rename_zip_toggle()
@@ -1322,7 +1368,7 @@ class ZipExtractorApp:
     def _draw_rename_zip_toggle(self) -> None:
         canvas = self.rename_zip_toggle
         canvas.delete("all")
-        enabled = self.folder_name_mode_var.get() in {"steam", "manifest"}
+        enabled = self.folder_name_mode_var.get() in {"smart", "steam", "manifest"}
         active = enabled and self.rename_zip_var.get()
         color = self.colors["accent"] if active else self.colors["border"]
         if not enabled:
@@ -1339,7 +1385,7 @@ class ZipExtractorApp:
         self.rename_zip_toggle_label.configure(cursor="hand2" if enabled else "arrow")
 
     def _update_rename_zip_state(self) -> None:
-        supports_rename = self.folder_name_mode_var.get() in {"steam", "manifest"}
+        supports_rename = self.folder_name_mode_var.get() in {"smart", "steam", "manifest"}
         if not supports_rename:
             self.rename_zip_var.set(False)
         if hasattr(self, "name_mode_buttons"):
@@ -1773,7 +1819,7 @@ class ZipExtractorApp:
         name_mode = self.folder_name_mode_var.get()
         use_steam_title = name_mode == "steam"
         use_manifest_name = name_mode == "manifest"
-        rename_archives = self.rename_zip_var.get() and (use_steam_title or use_manifest_name)
+        rename_archives = self.rename_zip_var.get() and name_mode in {"smart", "steam", "manifest"}
         if use_steam_title:
             invalid = [path.name for path in archives if not re.fullmatch(r"\d+", path.stem)]
             if invalid:
@@ -1810,6 +1856,8 @@ class ZipExtractorApp:
         try:
             use_steam_title = name_mode == "steam"
             use_manifest_name = name_mode == "manifest"
+            use_smart_name = name_mode == "smart"
+
             def report(index: int, count: int, archive_name: str) -> None:
                 self.events.put(("prepare_progress", index, count, archive_name))
 
@@ -1820,6 +1868,7 @@ class ZipExtractorApp:
                 report,
                 rename_archives=rename_archives,
                 use_manifest_name=use_manifest_name,
+                use_smart_name=use_smart_name,
             )
             self.events.put(("prepared", jobs))
         except Exception as exc:
