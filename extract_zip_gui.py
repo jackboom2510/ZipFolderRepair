@@ -215,15 +215,14 @@ def prepare_extraction_jobs(
     }
     if use_steam_title and use_manifest_name:
         raise ValueError("Chỉ có thể chọn một nguồn tên folder.")
-    if rename_archives and (not use_steam_title or use_manifest_name):
-        raise ValueError("Chỉ có thể đổi tên ZIP gốc khi dùng tên Steam Workshop.")
+    if rename_archives and not (use_steam_title or use_manifest_name):
+        raise ValueError("Hãy chọn tên Steam hoặc manifest để đổi tên ZIP gốc.")
 
     for index, archive in enumerate(archive_paths, start=1):
         workshop_id = archive.stem if re.fullmatch(r"\d+", archive.stem) else None
-        if (use_steam_title or rename_archives) and workshop_id is None:
-            action = "đổi tên file ZIP" if rename_archives else "đặt tên folder theo Steam"
+        if use_steam_title and workshop_id is None:
             raise ValueError(
-                f"Không thể {action}: tên ZIP '{archive.name}' không phải Workshop ID dạng số."
+                f"Không thể dùng tên Steam: ZIP '{archive.name}' không có Workshop ID dạng số."
             )
 
         metadata: dict = {}
@@ -238,6 +237,7 @@ def prepare_extraction_jobs(
             metadata = metadata_cache[workshop_id]
 
         title = metadata.get("title")
+        manifest_name = None
         resolved_name = title
         if use_steam_title:
             if not title:
@@ -268,12 +268,17 @@ def prepare_extraction_jobs(
 
         archive_rename_to = None
         if rename_archives:
-            if not title:
-                raise RuntimeError(
-                    metadata.get("lookup_error")
-                    or f"Không có tên Steam để đổi tên ZIP {archive.name}."
+            if use_steam_title:
+                if not title:
+                    raise RuntimeError(
+                        metadata.get("lookup_error")
+                        or f"Không có tên Steam để đổi tên ZIP {archive.name}."
+                    )
+                renamed_stem = safe_workshop_name(title, workshop_id or archive.stem)
+            else:
+                renamed_stem = safe_folder_name(
+                    manifest_name or archive.stem, archive.stem
                 )
-            renamed_stem = safe_workshop_name(title, workshop_id or archive.stem)
             archive_rename_to = archive.with_name(f"{renamed_stem}.zip")
             rename_key = os.path.normcase(str(archive_rename_to.resolve())).casefold()
             current_key = os.path.normcase(str(archive.resolve())).casefold()
@@ -683,122 +688,350 @@ class ZipExtractorApp:
         self.root.after(120, self._poll_events)
         self.root.after(1500, self._schedule_dashboard_refresh)
 
+    def _configure_theme(self) -> None:
+        self.colors = {
+            "app": "#F7F6F3",
+            "sidebar": "#F1F0EC",
+            "surface": "#FFFFFF",
+            "text": "#252422",
+            "muted": "#77756F",
+            "border": "#E5E3DE",
+            "accent": "#C15F3C",
+            "accent_hover": "#A94F31",
+            "accent_soft": "#F9EEE9",
+            "selected": "#ECEAE5",
+        }
+        self.root.configure(bg=self.colors["app"])
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TFrame", background=self.colors["app"])
+        style.configure("App.TFrame", background=self.colors["app"])
+        style.configure("Card.TFrame", background=self.colors["surface"])
+        style.configure(
+            "TLabel", background=self.colors["app"], foreground=self.colors["text"],
+            font=("Segoe UI", 10),
+        )
+        style.configure(
+            "Muted.TLabel", background=self.colors["app"], foreground=self.colors["muted"],
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Card.TLabel", background=self.colors["surface"], foreground=self.colors["text"],
+            font=("Segoe UI", 10),
+        )
+        style.configure(
+            "TLabelframe", background=self.colors["surface"], bordercolor=self.colors["border"],
+            relief="solid", borderwidth=1,
+        )
+        style.configure(
+            "TLabelframe.Label", background=self.colors["surface"], foreground=self.colors["text"],
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "Card.TLabelframe", background=self.colors["surface"], bordercolor=self.colors["border"],
+            relief="solid", borderwidth=1,
+        )
+        style.configure(
+            "Card.TLabelframe.Label", background=self.colors["surface"],
+            foreground=self.colors["text"], font=("Segoe UI", 10, "bold"),
+        )
+        style.configure(
+            "TButton", background=self.colors["surface"], foreground=self.colors["text"],
+            bordercolor=self.colors["border"], padding=(12, 8), font=("Segoe UI", 9),
+        )
+        style.map(
+            "TButton",
+            background=[("active", self.colors["selected"]), ("disabled", self.colors["sidebar"])],
+            foreground=[("disabled", self.colors["muted"])],
+        )
+        style.configure(
+            "Accent.TButton", background=self.colors["accent"], foreground="#FFFFFF",
+            bordercolor=self.colors["accent"], padding=(15, 9), font=("Segoe UI", 10, "bold"),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", self.colors["accent_hover"]), ("disabled", self.colors["border"])],
+            foreground=[("disabled", self.colors["muted"])],
+        )
+        style.configure(
+            "TEntry", fieldbackground=self.colors["surface"], foreground=self.colors["text"],
+            bordercolor=self.colors["border"], padding=8,
+        )
+        style.configure(
+            "TProgressbar", background=self.colors["accent"], troughcolor=self.colors["border"],
+            bordercolor=self.colors["app"], thickness=8,
+        )
+        style.configure(
+            "Treeview", background=self.colors["surface"], fieldbackground=self.colors["surface"],
+            foreground=self.colors["text"], rowheight=32, borderwidth=0,
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Treeview.Heading", background=self.colors["sidebar"], foreground=self.colors["muted"],
+            relief="flat", padding=(8, 9), font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Treeview.Heading", background=[("active", self.colors["selected"])],
+            foreground=[("active", self.colors["text"])],
+        )
+        style.configure(
+            "Vertical.TScrollbar", background=self.colors["sidebar"], troughcolor=self.colors["app"],
+            bordercolor=self.colors["app"], arrowsize=12,
+        )
+
     def _build_ui(self) -> None:
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill=BOTH, expand=True)
-        extract_tab = ttk.Frame(self.notebook, padding=18)
-        dashboard_tab = ttk.Frame(self.notebook, padding=12)
-        local_mods_tab = ttk.Frame(self.notebook, padding=12)
-        self.notebook.add(extract_tab, text="Giải nén ZIP")
-        self.notebook.add(dashboard_tab, text="Dashboard / Log")
-        self.notebook.add(local_mods_tab, text="Mods cục bộ")
-        outer = extract_tab
+        self._configure_theme()
+        self.root.title("ZipFolderRepair")
+        self.root.geometry("1180x800")
+        self.root.minsize(1080, 720)
 
-        ttk.Label(
-            outer,
-            text="Giải nén ZIP lỗi — hỗ trợ chọn nhiều mod",
-            font=("TkDefaultFont", 14, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
-        ttk.Label(
-            outer,
-            text=(
-                "Có thể chọn nhiều ZIP cùng lúc. Mỗi ZIP được giải nén vào folder riêng; "
-                "folder lỗi 0 byte được khôi phục. Nếu folder đích đã tồn tại, bạn có thể "
-                "thay thế, bỏ qua ZIP hoặc tạo bản sao."
-            ),
-            wraplength=700,
-        ).pack(anchor="w", pady=(0, 12))
+        shell = tk.Frame(self.root, bg=self.colors["app"])
+        shell.pack(fill=BOTH, expand=True)
+        sidebar = tk.Frame(shell, bg=self.colors["sidebar"], width=220)
+        sidebar.pack(side=LEFT, fill="y")
+        sidebar.pack_propagate(False)
+        main = tk.Frame(shell, bg=self.colors["app"])
+        main.pack(side=LEFT, fill=BOTH, expand=True)
 
-        zip_frame = ttk.LabelFrame(outer, text="Các file ZIP")
-        zip_frame.pack(fill=X, pady=(0, 8))
-        list_frame = ttk.Frame(zip_frame)
-        list_frame.pack(fill=X, padx=8, pady=(8, 4))
+        brand = tk.Frame(sidebar, bg=self.colors["sidebar"])
+        brand.pack(fill=X, padx=18, pady=(24, 28))
+        tk.Label(
+            brand, text="Z", bg=self.colors["accent"], fg="#FFFFFF",
+            font=("Segoe UI", 15, "bold"), width=2, height=1,
+        ).pack(side=LEFT, padx=(0, 10))
+        tk.Label(
+            brand, text="ZIPFOLDER\nREPAIR", justify=LEFT, anchor="w",
+            bg=self.colors["sidebar"], fg=self.colors["text"],
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side=LEFT)
+
+        tk.Label(
+            sidebar, text="WORKSPACE", bg=self.colors["sidebar"], fg=self.colors["muted"],
+            font=("Segoe UI", 8, "bold"), anchor="w",
+        ).pack(fill=X, padx=20, pady=(0, 8))
+        self.nav_buttons: dict[str, tk.Button] = {}
+        navigation = (
+            ("extract", "⇧   Giải nén ZIP"),
+            ("dashboard", "◷   Tổng quan"),
+            ("mods", "▤   Mods cục bộ"),
+        )
+        for page_key, label in navigation:
+            button = tk.Button(
+                sidebar, text=label, anchor="w", padx=14, pady=11,
+                bg=self.colors["sidebar"], fg=self.colors["muted"],
+                activebackground=self.colors["selected"], activeforeground=self.colors["text"],
+                relief="flat", borderwidth=0, highlightthickness=0,
+                font=("Segoe UI", 10), cursor="hand2",
+                command=lambda key=page_key: self._show_page(key),
+            )
+            button.pack(fill=X, padx=10, pady=2)
+            self.nav_buttons[page_key] = button
+
+        tk.Frame(sidebar, bg=self.colors["border"], height=1).pack(fill=X, padx=16, pady=18)
+        tk.Label(
+            sidebar, text="Local workspace", bg=self.colors["sidebar"], fg=self.colors["muted"],
+            font=("Segoe UI", 9), anchor="w",
+        ).pack(side="bottom", fill=X, padx=20, pady=(0, 20))
+        tk.Button(
+            sidebar, text="Thoát", anchor="w", padx=14, pady=9,
+            bg=self.colors["sidebar"], fg=self.colors["muted"],
+            activebackground=self.colors["selected"], activeforeground=self.colors["text"],
+            relief="flat", borderwidth=0, highlightthickness=0,
+            font=("Segoe UI", 9), cursor="hand2", command=self.root.destroy,
+        ).pack(side="bottom", fill=X, padx=10, pady=(0, 8))
+
+        header = tk.Frame(main, bg=self.colors["app"])
+        header.pack(fill=X, padx=30, pady=(24, 14))
+        self.page_title = tk.Label(
+            header, text="", bg=self.colors["app"], fg=self.colors["text"],
+            font=("Segoe UI", 20, "bold"), anchor="w",
+        )
+        self.page_title.pack(anchor="w")
+        self.page_subtitle = tk.Label(
+            header, text="", bg=self.colors["app"], fg=self.colors["muted"],
+            font=("Segoe UI", 10), anchor="w",
+        )
+        self.page_subtitle.pack(anchor="w", pady=(4, 0))
+
+        self.page_host = ttk.Frame(main, style="App.TFrame")
+        self.page_host.pack(fill=BOTH, expand=True, padx=30, pady=(0, 24))
+        self.pages: dict[str, ttk.Frame] = {}
+        for page_key in ("extract", "dashboard", "mods"):
+            self.pages[page_key] = ttk.Frame(
+                self.page_host, style="App.TFrame", padding=(0, 4, 0, 0)
+            )
+
+        outer = self.pages["extract"]
+        dashboard_tab = self.pages["dashboard"]
+        local_mods_tab = self.pages["mods"]
+
+        zip_frame = ttk.LabelFrame(outer, text="Tệp ZIP", style="Card.TLabelframe", padding=12)
+        zip_frame.pack(fill=X, pady=(0, 12))
+        list_frame = ttk.Frame(zip_frame, style="Card.TFrame")
+        list_frame.pack(fill=X, pady=(0, 8))
         self.archive_listbox = tk.Listbox(
-            list_frame, height=7, selectmode=tk.EXTENDED, exportselection=False
+            list_frame, height=5, selectmode=tk.EXTENDED, exportselection=False,
+            bg=self.colors["surface"], fg=self.colors["text"],
+            selectbackground=self.colors["accent_soft"], selectforeground=self.colors["text"],
+            relief="flat", borderwidth=0, highlightthickness=1,
+            highlightbackground=self.colors["border"], activestyle="none",
+            font=("Segoe UI", 9),
         )
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.archive_listbox.yview)
         self.archive_listbox.configure(yscrollcommand=scrollbar.set)
         self.archive_listbox.pack(side=LEFT, fill=X, expand=True)
         scrollbar.pack(side="right", fill="y")
 
-        zip_buttons = ttk.Frame(zip_frame)
-        zip_buttons.pack(fill=X, padx=8, pady=(2, 8))
-        ttk.Button(zip_buttons, text="Chọn ZIP…", command=self._browse_archives).pack(side=LEFT)
+        zip_buttons = ttk.Frame(zip_frame, style="Card.TFrame")
+        zip_buttons.pack(fill=X)
+        ttk.Button(zip_buttons, text="Chọn ZIP", style="Accent.TButton", command=self._browse_archives).pack(side=LEFT)
         ttk.Button(zip_buttons, text="Bỏ mục chọn", command=self._remove_selected_archives).pack(
             side=LEFT, padx=(8, 0)
         )
-        ttk.Button(zip_buttons, text="Xóa danh sách", command=self._clear_archives).pack(
+        ttk.Button(zip_buttons, text="Xóa tất cả", command=self._clear_archives).pack(
             side=LEFT, padx=(8, 0)
         )
 
         self._path_row(
-            outer, "Thư mục mẹ Mods", self.destination_var, self._browse_destination
+            outer, "Thư mục Mods", self.destination_var, self._browse_destination
         )
-        name_options = ttk.LabelFrame(outer, text="Tên folder mod")
-        name_options.pack(fill=X, pady=(8, 0))
-        ttk.Radiobutton(
-            name_options,
-            text="Tên manifest (mặc định; nếu thiếu Name sẽ dùng tên ZIP)",
-            variable=self.folder_name_mode_var,
-            value="manifest",
-            command=self._update_rename_zip_state,
-        ).pack(anchor="w", padx=8, pady=(6, 0))
-        ttk.Radiobutton(
-            name_options,
-            text="Tên Steam Workshop (tiêu đề kèm ID số từ tên ZIP)",
-            variable=self.folder_name_mode_var,
-            value="steam",
-            command=self._update_rename_zip_state,
-        ).pack(anchor="w", padx=8)
-        ttk.Radiobutton(
-            name_options,
-            text="Tên file ZIP (không thêm _extracted)",
-            variable=self.folder_name_mode_var,
-            value="archive",
-            command=self._update_rename_zip_state,
-        ).pack(anchor="w", padx=8)
-        self.rename_zip_checkbutton = ttk.Checkbutton(
-            name_options,
-            text="Đồng thời đổi tên file .zip gốc theo tên Steam Workshop",
-            variable=self.rename_zip_var,
-            command=self._update_rename_zip_state,
+        name_options = ttk.LabelFrame(
+            outer, text="Đặt tên folder", style="Card.TLabelframe", padding=12
         )
-        self.rename_zip_checkbutton.pack(anchor="w", padx=8, pady=(2, 4))
-        ttk.Label(
-            outer,
-            text=(
-                "Mặc định lấy Name trong manifest.xml; nếu không đọc được Name, dùng tên file ZIP "
-                "không kèm _extracted. Steam yêu cầu ZIP có tên ID số (ví dụ 123456789.zip), "
-                "tra cứu tiêu đề và luôn kèm ID vào tên folder/file ZIP để dễ nhận diện. Đổi tên ZIP "
-                "chỉ áp dụng ở chế độ Steam; chế độ manifest chỉ đổi tên folder. Nếu tên folder trùng, "
-                "ứng dụng sẽ yêu cầu thay thế, bỏ qua hoặc tạo bản sao."
-            ),
-            wraplength=700,
-        ).pack(anchor="w", padx=(4, 0), pady=(4, 0))
-        self._update_rename_zip_state()
+        name_options.pack(fill=X, pady=(10, 0))
+        self.name_mode_buttons: dict[str, tk.Button] = {}
+        mode_specs = (
+            ("manifest", "Manifest", "Ưu tiên tên mod trong manifest.xml."),
+            ("steam", "Steam Workshop", "Tra theo ID và kèm ID số."),
+            ("archive", "Tên file ZIP", "Dùng tên ZIP, không thêm hậu tố."),
+        )
+        mode_row = ttk.Frame(name_options, style="Card.TFrame")
+        mode_row.pack(fill=X, pady=(0, 10))
+        for index, (mode, title, detail) in enumerate(mode_specs):
+            mode_row.columnconfigure(index, weight=1, uniform="name-mode")
+            button = tk.Button(
+                mode_row, text=f"{title}\n{detail}", anchor="w", justify=LEFT,
+                wraplength=205, padx=12, pady=11, relief="flat", borderwidth=0,
+                highlightthickness=1, font=("Segoe UI", 9), cursor="hand2",
+                command=lambda selected=mode: self._select_folder_name_mode(selected),
+            )
+            button.grid(row=0, column=index, sticky="nsew", padx=(0 if index == 0 else 8, 0))
+            self.name_mode_buttons[mode] = button
+        toggle_row = tk.Frame(name_options, bg=self.colors["surface"])
+        toggle_row.pack(fill=X)
+        self.rename_zip_toggle = tk.Canvas(
+            toggle_row, width=42, height=24, bg=self.colors["surface"],
+            highlightthickness=0, cursor="hand2",
+        )
+        self.rename_zip_toggle.pack(side=LEFT, padx=(0, 8))
+        self.rename_zip_toggle_label = tk.Label(
+            toggle_row, text="Đổi tên file ZIP theo tên đã chọn", anchor="w",
+            bg=self.colors["surface"], fg=self.colors["text"],
+            font=("Segoe UI", 9), cursor="hand2",
+        )
+        self.rename_zip_toggle_label.pack(side=LEFT)
+        self.rename_zip_toggle.bind("<Button-1>", lambda _event: self._toggle_rename_zip())
+        self.rename_zip_toggle_label.bind("<Button-1>", lambda _event: self._toggle_rename_zip())
 
-        self.progress = ttk.Progressbar(outer, variable=self.progress_var, maximum=100, mode="determinate")
-        self.progress.pack(fill=X, pady=(16, 6))
-        ttk.Label(outer, textvariable=self.status_var, wraplength=700).pack(anchor="w")
+        self.status_card = tk.Frame(
+            outer, bg=self.colors["surface"], highlightthickness=1,
+            highlightbackground=self.colors["border"], padx=14, pady=12,
+        )
+        self.status_card.pack(fill=X, pady=(14, 0))
+        self.progress = ttk.Progressbar(
+            self.status_card, variable=self.progress_var, maximum=100, mode="determinate"
+        )
+        self.progress.pack(fill=X, pady=(0, 8))
+        self.status_label = tk.Label(
+            self.status_card, textvariable=self.status_var, bg=self.colors["surface"],
+            fg=self.colors["muted"], font=("Segoe UI", 9), anchor="w",
+        )
+        self.status_label.pack(fill=X)
 
-        bottom = ttk.Frame(outer)
-        bottom.pack(fill=X, pady=(16, 0))
-        self.extract_button = ttk.Button(bottom, text="Giải nén", command=self._start_extraction)
+        actions = ttk.Frame(outer, style="App.TFrame")
+        actions.pack(fill=X, pady=(14, 0))
+        self.extract_button = ttk.Button(
+            actions, text="Giải nén ZIP", style="Accent.TButton", command=self._start_extraction
+        )
         self.extract_button.pack(side=LEFT)
-        ttk.Button(bottom, text="Thoát", command=self.root.destroy).pack(side=LEFT, padx=(8, 0))
         self._build_dashboard(dashboard_tab)
         self._refresh_dashboard(force=True)
         self._build_local_mods_ui(local_mods_tab)
+        self._update_rename_zip_state()
         if self.current_mods_root and self.current_mods_root.is_dir():
             self._scan_local_mods()
+        self._show_page("extract")
+
+    def _show_page(self, page_key: str) -> None:
+        page_data = {
+            "extract": ("Giải nén ZIP", "Giải nén và sắp xếp mod vào thư mục Mods."),
+            "dashboard": ("Tổng quan", "Theo dõi các mod đã xử lý và version."),
+            "mods": ("Mods cục bộ", "Xem mod đã cài và thông tin trong manifest."),
+        }
+        for frame in self.pages.values():
+            frame.pack_forget()
+        self.pages[page_key].pack(fill=BOTH, expand=True)
+        title, subtitle = page_data[page_key]
+        self.page_title.configure(text=title)
+        self.page_subtitle.configure(text=subtitle)
+        for key, button in self.nav_buttons.items():
+            active = key == page_key
+            button.configure(
+                bg=self.colors["surface"] if active else self.colors["sidebar"],
+                fg=self.colors["accent"] if active else self.colors["muted"],
+                font=("Segoe UI", 10, "bold" if active else "normal"),
+            )
+
+    def _refresh_name_mode_cards(self) -> None:
+        for mode, button in self.name_mode_buttons.items():
+            selected = self.folder_name_mode_var.get() == mode
+            button.configure(
+                bg=self.colors["accent_soft"] if selected else self.colors["surface"],
+                fg=self.colors["accent"] if selected else self.colors["text"],
+                activebackground=self.colors["accent_soft"] if selected else self.colors["selected"],
+                highlightbackground=self.colors["accent"] if selected else self.colors["border"],
+            )
+
+    def _select_folder_name_mode(self, mode: str) -> None:
+        self.folder_name_mode_var.set(mode)
+        self._update_rename_zip_state()
+
+    def _toggle_rename_zip(self) -> None:
+        if self.folder_name_mode_var.get() not in {"steam", "manifest"}:
+            return
+        self.rename_zip_var.set(not self.rename_zip_var.get())
+        self._draw_rename_zip_toggle()
+
+    def _draw_rename_zip_toggle(self) -> None:
+        canvas = self.rename_zip_toggle
+        canvas.delete("all")
+        enabled = self.folder_name_mode_var.get() in {"steam", "manifest"}
+        active = enabled and self.rename_zip_var.get()
+        color = self.colors["accent"] if active else self.colors["border"]
+        if not enabled:
+            color = self.colors["selected"]
+        canvas.create_oval(2, 3, 20, 21, fill=color, outline=color)
+        canvas.create_rectangle(11, 3, 31, 21, fill=color, outline=color)
+        canvas.create_oval(22, 3, 40, 21, fill=color, outline=color)
+        knob_x = 23 if active else 3
+        canvas.create_oval(knob_x, 4, knob_x + 16, 20, fill="#FFFFFF", outline="#FFFFFF")
+        self.rename_zip_toggle_label.configure(
+            fg=self.colors["muted"] if not enabled else self.colors["text"]
+        )
+        canvas.configure(cursor="hand2" if enabled else "arrow")
+        self.rename_zip_toggle_label.configure(cursor="hand2" if enabled else "arrow")
 
     def _update_rename_zip_state(self) -> None:
-        steam_mode = self.folder_name_mode_var.get() == "steam"
-        if not steam_mode:
+        supports_rename = self.folder_name_mode_var.get() in {"steam", "manifest"}
+        if not supports_rename:
             self.rename_zip_var.set(False)
-        self.rename_zip_checkbutton.configure(
-            state="normal" if steam_mode else "disabled"
-        )
+        if hasattr(self, "name_mode_buttons"):
+            self._refresh_name_mode_cards()
+        if hasattr(self, "rename_zip_toggle"):
+            self._draw_rename_zip_toggle()
 
     def _make_tree_sortable(self, tree, columns) -> None:
         self._tree_heading_texts[tree] = {
@@ -846,23 +1079,18 @@ class ZipExtractorApp:
             self._sort_treeview(tree, state[0], state[1])
 
     def _build_dashboard(self, parent) -> None:
-        header = ttk.Frame(parent)
-        header.pack(fill=X, pady=(0, 8))
+        header = ttk.Frame(parent, style="App.TFrame")
+        header.pack(fill=X, pady=(0, 10))
         ttk.Label(
             header,
-            text="Quản lý phiên bản mod",
-            font=("TkDefaultFont", 14, "bold"),
+            text="Current là bản vừa tải · Old là bản đã cài trước đó.",
+            style="Muted.TLabel",
         ).pack(side=LEFT)
         ttk.Button(
             header,
             text="Làm mới",
             command=lambda: self._refresh_dashboard(force=True),
         ).pack(side="right")
-        ttk.Label(
-            parent,
-            text="Current là version vừa tải; Old là version trong manifest của mod đã cài trước đó (hoặc bằng Current nếu chưa có bản cũ).",
-            wraplength=940,
-        ).pack(anchor="w", pady=(0, 6))
 
         panes = ttk.Panedwindow(parent, orient="vertical")
         panes.pack(fill=BOTH, expand=True)
@@ -913,7 +1141,13 @@ class ZipExtractorApp:
         )
         text_frame = ttk.Frame(log_frame)
         text_frame.pack(fill=BOTH, expand=True)
-        self.dashboard_log_text = tk.Text(text_frame, height=10, wrap="none", state="disabled")
+        self.dashboard_log_text = tk.Text(
+            text_frame, height=10, wrap="none", state="disabled",
+            bg=self.colors["surface"], fg=self.colors["text"],
+            insertbackground=self.colors["text"], selectbackground=self.colors["accent_soft"],
+            relief="flat", borderwidth=0, highlightthickness=1,
+            highlightbackground=self.colors["border"], font=("Segoe UI", 9), padx=10, pady=8,
+        )
         log_y = ttk.Scrollbar(text_frame, orient="vertical", command=self.dashboard_log_text.yview)
         log_x = ttk.Scrollbar(text_frame, orient="horizontal", command=self.dashboard_log_text.xview)
         self.dashboard_log_text.configure(yscrollcommand=log_y.set, xscrollcommand=log_x.set)
@@ -1008,21 +1242,7 @@ class ZipExtractorApp:
         )
 
     def _build_local_mods_ui(self, parent) -> None:
-        ttk.Label(
-            parent,
-            text="Quản lý Mods cục bộ",
-            font=("TkDefaultFont", 14, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
-        ttk.Label(
-            parent,
-            text=(
-                "Quét các thư mục con trực tiếp trong thư mục Mods. Nếu manifest.xml có Name, "
-                "tên đó được ưu tiên hiển thị; cột Tên thư mục luôn giữ tên trên ổ đĩa."
-            ),
-            wraplength=940,
-        ).pack(anchor="w", pady=(0, 10))
-
-        root_row = ttk.Frame(parent)
+        root_row = ttk.Frame(parent, style="App.TFrame")
         root_row.pack(fill=X, pady=(0, 8))
         ttk.Label(root_row, text="Thư mục Mods", width=18).pack(side=LEFT)
         ttk.Entry(root_row, textvariable=self.mods_root_var).pack(
@@ -1138,9 +1358,9 @@ class ZipExtractorApp:
 
     @staticmethod
     def _path_row(parent, label: str, variable: tk.StringVar, browse_command) -> None:
-        row = ttk.Frame(parent)
+        row = ttk.Frame(parent, style="App.TFrame")
         row.pack(fill=X, pady=5)
-        ttk.Label(row, text=label, width=22).pack(side=LEFT)
+        ttk.Label(row, text=label, width=16, style="Muted.TLabel").pack(side=LEFT)
         ttk.Entry(row, textvariable=variable).pack(side=LEFT, fill=X, expand=True, padx=(0, 8))
         ttk.Button(row, text="Duyệt…", command=browse_command).pack(side=LEFT)
 
@@ -1216,13 +1436,13 @@ class ZipExtractorApp:
         name_mode = self.folder_name_mode_var.get()
         use_steam_title = name_mode == "steam"
         use_manifest_name = name_mode == "manifest"
-        rename_archives = self.rename_zip_var.get() and use_steam_title
-        if use_steam_title or rename_archives:
+        rename_archives = self.rename_zip_var.get() and (use_steam_title or use_manifest_name)
+        if use_steam_title:
             invalid = [path.name for path in archives if not re.fullmatch(r"\d+", path.stem)]
             if invalid:
                 messagebox.showerror(
                     "Không nhận diện được Workshop ID",
-                    "Đặt tên folder theo Steam hoặc đổi tên ZIP yêu cầu tên từng ZIP "
+                    "Đặt tên folder theo Steam yêu cầu tên từng ZIP "
                     "là ID số, ví dụ 3830180473.zip. "
                     f"File không hợp lệ: {invalid[0]}",
                     parent=self.root,
