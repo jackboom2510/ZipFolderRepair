@@ -125,6 +125,14 @@ def safe_folder_name(title: str, fallback: str) -> str:
     return title
 
 
+def safe_workshop_name(title: str, workshop_id: str) -> str:
+    """Keep the numeric Workshop ID in a portable title, even if it is long."""
+    suffix = f" ({workshop_id})"
+    max_title_length = max(1, 120 - len(suffix))
+    safe_title = safe_folder_name(title, workshop_id)[:max_title_length].rstrip(". ")
+    return safe_folder_name(f"{safe_title}{suffix}", workshop_id)
+
+
 def rename_file_without_overwrite(source: Path, target: Path) -> None:
     """Rename a file without ever replacing an existing path."""
     if os.path.lexists(target):
@@ -147,12 +155,56 @@ def rename_file_without_overwrite(source: Path, target: Path) -> None:
         raise
 
 
+def manifest_from_archive(archive_path: Path) -> dict:
+    """Read identity and version fields from a ZIP's matching manifest.xml."""
+    try:
+        with zipfile.ZipFile(archive_path, "r") as archive:
+            candidates = [
+                info for info in archive.infolist()
+                if not info.is_dir()
+                and PurePosixPath(info.filename.replace("\\", "/")).name.casefold()
+                == "manifest.xml"
+            ]
+            if not candidates:
+                return {"manifest_error": "manifest.xml not found in ZIP"}
+            candidates.sort(
+                key=lambda info: (
+                    "/" in info.filename.replace("\\", "/"),
+                    info.filename.casefold(),
+                )
+            )
+            member = candidates[0]
+            root = ET.fromstring(archive.read(member))
+            values = {
+                element.tag.rsplit("}", 1)[-1].casefold(): (element.text or "").strip()
+                for element in root.iter()
+                if (element.text or "").strip()
+            }
+            return {
+                "manifest_path": member.filename,
+                "manifest_id": values.get("id"),
+                "name": values.get("name"),
+                "author": values.get("author"),
+                "current_version": values.get("modversion"),
+                "manifest_error": None,
+            }
+    except (OSError, zipfile.BadZipFile, ET.ParseError, RuntimeError) as exc:
+        return {"manifest_error": f"Could not read manifest.xml from ZIP: {exc}"}
+
+
+def manifest_name_from_archive(archive_path: Path) -> tuple[str | None, str | None]:
+    """Read the mod Name from the manifest.xml inside a ZIP, if available."""
+    manifest = manifest_from_archive(archive_path)
+    return manifest.get("name"), manifest.get("manifest_error")
+
+
 def prepare_extraction_jobs(
     archive_paths: list[Path],
     output_root: Path,
     use_steam_title: bool,
     progress=None,
     rename_archives: bool = False,
+    use_manifest_name: bool = False,
 ) -> list[ExtractionJob]:
     """Build one non-colliding output folder per archive."""
     metadata_cache: dict[str, dict] = {}
@@ -161,6 +213,10 @@ def prepare_extraction_jobs(
     reserved_archive_paths = {
         os.path.normcase(str(path.resolve())).casefold() for path in archive_paths
     }
+    if use_steam_title and use_manifest_name:
+        raise ValueError("Chỉ có thể chọn một nguồn tên folder.")
+    if rename_archives and (not use_steam_title or use_manifest_name):
+        raise ValueError("Chỉ có thể đổi tên ZIP gốc khi dùng tên Steam Workshop.")
 
     for index, archive in enumerate(archive_paths, start=1):
         workshop_id = archive.stem if re.fullmatch(r"\d+", archive.stem) else None
@@ -182,15 +238,26 @@ def prepare_extraction_jobs(
             metadata = metadata_cache[workshop_id]
 
         title = metadata.get("title")
+        resolved_name = title
         if use_steam_title:
             if not title:
                 raise RuntimeError(
                     metadata.get("lookup_error")
                     or f"Không có tên Steam cho Workshop ID {workshop_id}."
                 )
-            base_name = safe_folder_name(title, workshop_id or archive.stem)
+            base_name = safe_workshop_name(title, workshop_id or archive.stem)
+        elif use_manifest_name:
+            manifest_name, _manifest_error = manifest_name_from_archive(archive)
+            if manifest_name:
+                resolved_name = manifest_name
+                base_name = safe_folder_name(manifest_name, archive.stem)
+            else:
+                # Manifest naming is the default, but an absent/broken Name
+                # should not block extraction: fall back to the ZIP stem.
+                resolved_name = archive.stem
+                base_name = safe_folder_name(archive.stem, archive.stem)
         else:
-            base_name = safe_folder_name(f"{archive.stem}_extracted", "extracted")
+            base_name = safe_folder_name(archive.stem, archive.stem)
 
         candidate = base_name
         suffix = 2
@@ -206,7 +273,7 @@ def prepare_extraction_jobs(
                     metadata.get("lookup_error")
                     or f"Không có tên Steam để đổi tên ZIP {archive.name}."
                 )
-            renamed_stem = safe_folder_name(title, workshop_id or archive.stem)
+            renamed_stem = safe_workshop_name(title, workshop_id or archive.stem)
             archive_rename_to = archive.with_name(f"{renamed_stem}.zip")
             rename_key = os.path.normcase(str(archive_rename_to.resolve())).casefold()
             current_key = os.path.normcase(str(archive.resolve())).casefold()
@@ -222,7 +289,7 @@ def prepare_extraction_jobs(
 
         jobs.append(
             ExtractionJob(
-                archive, output_root / candidate, title, metadata,
+                archive, output_root / candidate, resolved_name, metadata,
                 archive_rename_to=archive_rename_to,
             )
         )
@@ -387,6 +454,50 @@ def parse_manifest(mod_folder: Path) -> dict:
         }
 
 
+def find_existing_mod_manifest(
+    mods_root: Path, destination: Path, incoming_manifest: dict
+) -> dict | None:
+    """Find the installed copy matching a new ZIP by manifest ID, name, or folder."""
+    if not mods_root.is_dir():
+        return None
+
+    incoming_id = (incoming_manifest.get("manifest_id") or "").strip().casefold()
+    incoming_name = (incoming_manifest.get("name") or "").strip().casefold()
+    destination_key = os.path.normcase(str(destination.resolve())).casefold()
+    candidates = sorted(
+        (path for path in mods_root.iterdir() if path.is_dir() and not path.is_symlink()),
+        key=lambda path: (path.name.casefold(), path.name),
+    )
+    matches: list[tuple[bool, dict]] = []
+    for folder in candidates:
+        existing = parse_manifest(folder)
+        existing_id = (existing.get("manifest_id") or "").strip().casefold()
+        existing_name = (existing.get("name") or "").strip().casefold()
+        is_destination = (
+            os.path.normcase(str(folder.resolve())).casefold() == destination_key
+        )
+
+        if incoming_id and existing_id:
+            if incoming_id != existing_id:
+                continue
+            matches.append((is_destination, existing))
+            continue
+
+        # If either manifest lacks an ID, use its name or the intended folder
+        # as a fallback, but don't match a known different manifest name.
+        if incoming_name and existing_name:
+            if incoming_name != existing_name:
+                continue
+            matches.append((is_destination, existing))
+        elif is_destination:
+            matches.append((True, existing))
+
+    if not matches:
+        return None
+    matches.sort(key=lambda item: not item[0])
+    return matches[0][1]
+
+
 def scan_local_mod_directories(mods_root: Path) -> list[dict]:
     """Scan direct mod folders and prefer manifest Name over the folder name."""
     if not mods_root.is_dir():
@@ -428,7 +539,7 @@ def scan_local_mod_directories(mods_root: Path) -> list[dict]:
 def sortable_column_key(value: str, column: str):
     """Natural, case-insensitive key used by clickable Treeview headers."""
     text = str(value or "").strip()
-    if column in {"current_version", "latest_version", "mod_version"}:
+    if column in {"current_version", "old_version", "mod_version"}:
         pieces = re.findall(r"\d+|[A-Za-z]+", text)
         if any(piece.isdigit() for piece in pieces):
             return (0, tuple((0, int(piece)) if piece.isdigit() else (1, piece.casefold()) for piece in pieces))
@@ -437,28 +548,32 @@ def sortable_column_key(value: str, column: str):
     return (1, text.casefold())
 
 
-def compare_mod_versions(current: str | None, latest: str | None) -> str:
-    """Compare numeric version components; latest remains Unknown without a source."""
-    if not current or not latest or latest.casefold() == "unknown":
+def compare_mod_versions(current: str | None, old: str | None) -> str:
+    """Compare the downloaded version with the previously installed version."""
+    if not current or not old or current.casefold() == "unknown" or old.casefold() == "unknown":
         return "Unknown"
+    if current.strip().casefold() == old.strip().casefold():
+        return "Unchanged"
+
     current_parts = [int(part) for part in re.findall(r"\d+", current)]
-    latest_parts = [int(part) for part in re.findall(r"\d+", latest)]
-    if not current_parts or not latest_parts:
+    old_parts = [int(part) for part in re.findall(r"\d+", old)]
+    if not current_parts or not old_parts:
         return "Unknown"
-    width = max(len(current_parts), len(latest_parts))
+    width = max(len(current_parts), len(old_parts))
     current_parts.extend([0] * (width - len(current_parts)))
-    latest_parts.extend([0] * (width - len(latest_parts)))
-    if current_parts < latest_parts:
-        return "Update available"
-    if current_parts > latest_parts:
-        return "Ahead of latest"
-    return "Up to date"
+    old_parts.extend([0] * (width - len(old_parts)))
+    if current_parts > old_parts:
+        return "Updated"
+    if current_parts < old_parts:
+        return "Downgraded"
+    return "Unchanged"
 
 
-def make_mod_log_record(job: ExtractionJob, manifest: dict) -> dict:
+def make_mod_log_record(
+    job: ExtractionJob, manifest: dict, old_version: str | None
+) -> dict:
     downloaded_at = datetime.now().astimezone().isoformat(timespec="seconds")
     workshop_id = job.archive.stem if re.fullmatch(r"\d+", job.archive.stem) else None
-    latest_version = "Unknown"
     current_version = manifest.get("current_version")
     return {
         "record_id": uuid.uuid4().hex,
@@ -473,8 +588,8 @@ def make_mod_log_record(job: ExtractionJob, manifest: dict) -> dict:
         "manifest_mod_id": manifest.get("manifest_id"),
         "last_downloaded_at": downloaded_at,
         "current_version": current_version,
-        "latest_version": latest_version,
-        "version_status": compare_mod_versions(current_version, latest_version),
+        "old_version": old_version,
+        "version_status": compare_mod_versions(current_version, old_version),
         "steam_title": job.steam_metadata.get("title"),
         "steam_updated_at": job.steam_metadata.get("updated_at_local"),
         "steam_updated_at_utc": job.steam_metadata.get("updated_at_utc"),
@@ -559,7 +674,7 @@ class ZipExtractorApp:
                     self.mods_root_var.set(str(candidate_root))
                     break
         self.destination_var = tk.StringVar()
-        self.use_steam_title_var = tk.BooleanVar(value=False)
+        self.folder_name_mode_var = tk.StringVar(value="manifest")
         self.rename_zip_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Chọn file ZIP để bắt đầu.")
         self.progress_var = tk.DoubleVar(value=0)
@@ -619,27 +734,48 @@ class ZipExtractorApp:
         self._path_row(
             outer, "Thư mục mẹ Mods", self.destination_var, self._browse_destination
         )
-        ttk.Checkbutton(
-            outer,
-            text="Đặt tên folder theo tên mod trên Steam Workshop",
-            variable=self.use_steam_title_var,
-        ).pack(anchor="w", pady=(8, 2))
-        ttk.Checkbutton(
-            outer,
-            text="Đổi tên file .zip gốc theo tên mod được phát hiện",
+        name_options = ttk.LabelFrame(outer, text="Tên folder mod")
+        name_options.pack(fill=X, pady=(8, 0))
+        ttk.Radiobutton(
+            name_options,
+            text="Tên manifest (mặc định; nếu thiếu Name sẽ dùng tên ZIP)",
+            variable=self.folder_name_mode_var,
+            value="manifest",
+            command=self._update_rename_zip_state,
+        ).pack(anchor="w", padx=8, pady=(6, 0))
+        ttk.Radiobutton(
+            name_options,
+            text="Tên Steam Workshop (tiêu đề kèm ID số từ tên ZIP)",
+            variable=self.folder_name_mode_var,
+            value="steam",
+            command=self._update_rename_zip_state,
+        ).pack(anchor="w", padx=8)
+        ttk.Radiobutton(
+            name_options,
+            text="Tên file ZIP (không thêm _extracted)",
+            variable=self.folder_name_mode_var,
+            value="archive",
+            command=self._update_rename_zip_state,
+        ).pack(anchor="w", padx=8)
+        self.rename_zip_checkbutton = ttk.Checkbutton(
+            name_options,
+            text="Đồng thời đổi tên file .zip gốc theo tên Steam Workshop",
             variable=self.rename_zip_var,
-        ).pack(anchor="w", pady=(2, 2))
+            command=self._update_rename_zip_state,
+        )
+        self.rename_zip_checkbutton.pack(anchor="w", padx=8, pady=(2, 4))
         ttk.Label(
             outer,
             text=(
-                "Workshop ID lấy từ tên ZIP dạng 123456789.zip. Cần internet để đọc tên và "
-                "thời điểm cập nhật trên Steam; mỗi ZIP được đặt trong folder riêng dưới Mods. "
-                "Khi bật đổi tên ZIP, file gốc được đổi tên sau khi giải nén thành công; "
-                "nếu tên đã tồn tại, ứng dụng tự thêm số để không ghi đè. Chọn thư mục mẹ Mods "
-                "cho từng batch."
+                "Mặc định lấy Name trong manifest.xml; nếu không đọc được Name, dùng tên file ZIP "
+                "không kèm _extracted. Steam yêu cầu ZIP có tên ID số (ví dụ 123456789.zip), "
+                "tra cứu tiêu đề và luôn kèm ID vào tên folder/file ZIP để dễ nhận diện. Đổi tên ZIP "
+                "chỉ áp dụng ở chế độ Steam; chế độ manifest chỉ đổi tên folder. Nếu tên folder trùng, "
+                "ứng dụng sẽ yêu cầu thay thế, bỏ qua hoặc tạo bản sao."
             ),
             wraplength=700,
-        ).pack(anchor="w", padx=(4, 0))
+        ).pack(anchor="w", padx=(4, 0), pady=(4, 0))
+        self._update_rename_zip_state()
 
         self.progress = ttk.Progressbar(outer, variable=self.progress_var, maximum=100, mode="determinate")
         self.progress.pack(fill=X, pady=(16, 6))
@@ -655,6 +791,14 @@ class ZipExtractorApp:
         self._build_local_mods_ui(local_mods_tab)
         if self.current_mods_root and self.current_mods_root.is_dir():
             self._scan_local_mods()
+
+    def _update_rename_zip_state(self) -> None:
+        steam_mode = self.folder_name_mode_var.get() == "steam"
+        if not steam_mode:
+            self.rename_zip_var.set(False)
+        self.rename_zip_checkbutton.configure(
+            state="normal" if steam_mode else "disabled"
+        )
 
     def _make_tree_sortable(self, tree, columns) -> None:
         self._tree_heading_texts[tree] = {
@@ -716,7 +860,7 @@ class ZipExtractorApp:
         ).pack(side="right")
         ttk.Label(
             parent,
-            text="Latest version hiện là Unknown nếu chưa có nguồn version mới; thời gian hiển thị theo giờ địa phương kèm UTC offset.",
+            text="Current là version vừa tải; Old là version trong manifest của mod đã cài trước đó (hoặc bằng Current nếu chưa có bản cũ).",
             wraplength=940,
         ).pack(anchor="w", pady=(0, 6))
 
@@ -729,7 +873,7 @@ class ZipExtractorApp:
 
         columns = (
             "record_id", "name", "author", "steam_item_id", "manifest_mod_id",
-            "last_downloaded_at", "current_version", "latest_version",
+            "last_downloaded_at", "current_version", "old_version",
             "version_status", "steam_updated_at",
         )
         self.dashboard_tree = ttk.Treeview(
@@ -743,7 +887,7 @@ class ZipExtractorApp:
             "manifest_mod_id": ("Manifest ID", 120),
             "last_downloaded_at": ("Last downloaded", 175),
             "current_version": ("Current", 100),
-            "latest_version": ("Latest", 90),
+            "old_version": ("Old", 90),
             "version_status": ("Status", 130),
             "steam_updated_at": ("Steam Workshop updated", 180),
         }
@@ -762,6 +906,7 @@ class ZipExtractorApp:
         self.dashboard_tree.tag_configure("unknown", foreground="#9a6700")
         self.dashboard_tree.tag_configure("updated", foreground="#b42318")
         self.dashboard_tree.tag_configure("current", foreground="#16794b")
+        self.dashboard_tree.tag_configure("downgraded", foreground="#9a6700")
 
         ttk.Label(log_frame, text="Log hoạt động (tự làm mới khi log thay đổi)").pack(
             anchor="w", pady=(8, 4)
@@ -818,10 +963,12 @@ class ZipExtractorApp:
         for record in rows:
             status = record.get("version_status") or "Unknown"
             tag = "unknown"
-            if status == "Up to date":
+            if status == "Unchanged":
                 tag = "current"
-            elif status in {"Update available", "Ahead of latest"}:
+            elif status == "Updated":
                 tag = "updated"
+            elif status == "Downgraded":
+                tag = "downgraded"
             values = (
                 record.get("record_id") or "Unknown",
                 record.get("name") or "Unknown",
@@ -830,7 +977,7 @@ class ZipExtractorApp:
                 record.get("manifest_mod_id") or "Unknown",
                 format_local_datetime(record.get("last_downloaded_at")),
                 record.get("current_version") or "Unknown",
-                record.get("latest_version") or "Unknown",
+                record.get("old_version") or "Unknown",
                 status,
                 format_local_datetime(record.get("steam_updated_at")),
             )
@@ -844,8 +991,8 @@ class ZipExtractorApp:
                 f"{format_local_datetime(record.get('last_downloaded_at'))} | "
                 f"{record.get('name') or 'Unknown'} by {record.get('author') or 'Unknown'} | "
                 f"Workshop {record.get('steam_item_id') or 'Unknown'} | "
-                f"version {record.get('current_version') or 'Unknown'} → "
-                f"{record.get('latest_version') or 'Unknown'} "
+                f"Current {record.get('current_version') or 'Unknown'} | "
+                f"Old {record.get('old_version') or 'Unknown'} "
                 f"[{record.get('version_status') or 'Unknown'}] | "
                 f"Steam updated {format_local_datetime(record.get('steam_updated_at'))}"
             )
@@ -1066,8 +1213,10 @@ class ZipExtractorApp:
             )
             return
 
-        use_steam_title = self.use_steam_title_var.get()
-        rename_archives = self.rename_zip_var.get()
+        name_mode = self.folder_name_mode_var.get()
+        use_steam_title = name_mode == "steam"
+        use_manifest_name = name_mode == "manifest"
+        rename_archives = self.rename_zip_var.get() and use_steam_title
         if use_steam_title or rename_archives:
             invalid = [path.name for path in archives if not re.fullmatch(r"\d+", path.stem)]
             if invalid:
@@ -1089,7 +1238,7 @@ class ZipExtractorApp:
         self.status_var.set(f"Đang chuẩn bị {len(archives)} ZIP…")
         worker = threading.Thread(
             target=self._prepare_worker,
-            args=(archives, output_root, use_steam_title, rename_archives),
+            args=(archives, output_root, name_mode, rename_archives),
             daemon=True,
         )
         worker.start()
@@ -1098,16 +1247,22 @@ class ZipExtractorApp:
         self,
         archives: list[Path],
         output_root: Path,
-        use_steam_title: bool,
+        name_mode: str,
         rename_archives: bool,
     ) -> None:
         try:
+            use_steam_title = name_mode == "steam"
+            use_manifest_name = name_mode == "manifest"
             def report(index: int, count: int, archive_name: str) -> None:
                 self.events.put(("prepare_progress", index, count, archive_name))
 
             jobs = prepare_extraction_jobs(
-                archives, output_root, use_steam_title, report,
+                archives,
+                output_root,
+                use_steam_title,
+                report,
                 rename_archives=rename_archives,
+                use_manifest_name=use_manifest_name,
             )
             self.events.put(("prepared", jobs))
         except Exception as exc:
@@ -1233,6 +1388,10 @@ class ZipExtractorApp:
                     ))
 
                 try:
+                    incoming_manifest = manifest_from_archive(job.archive)
+                    previous_manifest = find_existing_mod_manifest(
+                        job.destination.parent, job.destination, incoming_manifest
+                    )
                     if job.replace_existing and job.destination.exists():
                         if job.destination.is_symlink():
                             raise ValueError("Không thay thế symlink an toàn.")
@@ -1248,7 +1407,12 @@ class ZipExtractorApp:
                 total_files += files
                 total_bytes += size
                 manifest = parse_manifest(job.destination)
-                record = make_mod_log_record(job, manifest)
+                old_version = (
+                    previous_manifest.get("current_version")
+                    if previous_manifest is not None
+                    else manifest.get("current_version")
+                )
+                record = make_mod_log_record(job, manifest, old_version)
                 try:
                     append_mod_log(record, self.log_path)
                 except OSError as exc:
