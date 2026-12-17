@@ -7,13 +7,17 @@ Requires only Python's standard library (including Tkinter).
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import re
 import shutil
 import stat
+import sys
 import threading
 import traceback
+import urllib.parse
+import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -31,6 +35,60 @@ class ZipMember:
     info: zipfile.ZipInfo
     parts: tuple[str, ...]
     is_directory: bool
+
+
+def fetch_steam_workshop_title(workshop_id: str) -> str:
+    """Fetch a public Workshop item's title using Steam's published-file API."""
+    if not re.fullmatch(r"\d+", workshop_id):
+        raise ValueError("Steam Workshop ID phải chỉ gồm chữ số.")
+
+    endpoint = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
+    body = urllib.parse.urlencode(
+        {"itemcount": "1", "publishedfileids[0]": workshop_id}
+    ).encode("ascii")
+    request = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "ZipFolderRepair/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Không thể lấy tên mod từ Steam (ID {workshop_id}). "
+            "Kiểm tra kết nối internet hoặc tắt tùy chọn này để dùng tên mặc định."
+        ) from exc
+
+    details = payload.get("response", {}).get("publishedfiledetails", [])
+    if not details or details[0].get("result") != 1:
+        raise RuntimeError(
+            f"Steam không trả về mod hợp lệ cho Workshop ID {workshop_id}. "
+            "Có thể mod không tồn tại hoặc không công khai."
+        )
+    title = str(details[0].get("title", "")).strip()
+    if not title:
+        raise RuntimeError(f"Steam không trả về tên cho Workshop ID {workshop_id}.")
+    return title
+
+
+def safe_folder_name(title: str, fallback: str) -> str:
+    """Make a Workshop title safe and portable as a Windows folder name."""
+    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", title)
+    title = re.sub(r"\s+", " ", title).strip().rstrip(". ")
+    title = title[:120].rstrip(". ")
+    if not title or title in {".", ".."}:
+        title = fallback
+    reserved = {"CON", "PRN", "AUX", "NUL"}
+    reserved.update(f"COM{i}" for i in range(1, 10))
+    reserved.update(f"LPT{i}" for i in range(1, 10))
+    if title.split(".", 1)[0].upper() in reserved:
+        title = f"_{title}"
+    return title
 
 
 def _safe_parts(member_name: str) -> tuple[str, ...]:
@@ -159,12 +217,13 @@ class ZipExtractorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("ZIP extractor — khôi phục folder 0 byte")
-        self.root.minsize(650, 310)
+        self.root.minsize(690, 370)
         self.events: queue.Queue = queue.Queue()
         self.busy = False
 
         self.archive_var = tk.StringVar()
         self.destination_var = tk.StringVar()
+        self.use_steam_title_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Chọn file ZIP để bắt đầu.")
         self.progress_var = tk.DoubleVar(value=0)
 
@@ -191,6 +250,20 @@ class ZipExtractorApp:
 
         self._path_row(outer, "File ZIP", self.archive_var, self._browse_archive)
         self._path_row(outer, "Thư mục đích", self.destination_var, self._browse_destination)
+        ttk.Checkbutton(
+            outer,
+            text="Đặt tên folder giải nén theo tên mod trên Steam Workshop",
+            variable=self.use_steam_title_var,
+        ).pack(anchor="w", pady=(8, 2))
+        ttk.Label(
+            outer,
+            text=(
+                "Bật tùy chọn này để lấy Workshop ID từ tên file ZIP dạng 123456789.zip "
+                "và tra tên mod trên Steam. Cần kết nối internet; tên thư mục cuối cùng "
+                "sẽ thay cho phần cuối của đường dẫn đích."
+            ),
+            wraplength=640,
+        ).pack(anchor="w", padx=(4, 0))
 
         self.progress = ttk.Progressbar(outer, variable=self.progress_var, maximum=100, mode="determinate")
         self.progress.pack(fill=X, pady=(16, 6))
@@ -241,20 +314,63 @@ class ZipExtractorApp:
         if not archive.is_file():
             messagebox.showerror("Thiếu file ZIP", "Hãy chọn một file ZIP tồn tại.", parent=self.root)
             return
-        if destination.exists() and any(destination.iterdir()):
-            confirmed = messagebox.askyesno(
-                "Thư mục không rỗng",
-                "Thư mục đích đã có nội dung. File cùng tên có thể bị ghi đè. Tiếp tục?",
+
+        use_steam_title = self.use_steam_title_var.get()
+        if use_steam_title and not re.fullmatch(r"\d+", archive.stem):
+            messagebox.showerror(
+                "Không nhận diện được Workshop ID",
+                "Khi bật tùy chọn tên Steam, tên ZIP phải là Workshop ID dạng số, "
+                "ví dụ 3830180473.zip.",
                 parent=self.root,
             )
-            if not confirmed:
-                return
+            return
 
         self.busy = True
         self.extract_button.configure(state="disabled")
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
-        self.status_var.set("Đang kiểm tra archive…")
+        if use_steam_title:
+            self.status_var.set(f"Đang lấy tên mod từ Steam (ID {archive.stem})…")
+            worker = threading.Thread(
+                target=self._resolve_steam_destination,
+                args=(archive, destination, archive.stem),
+                daemon=True,
+            )
+            worker.start()
+            return
+
+        if not self._confirm_overwrite(destination):
+            self._finish()
+            return
+        self._launch_extraction(archive, destination)
+
+    def _confirm_overwrite(self, destination: Path) -> bool:
+        if destination.exists() and destination.is_dir() and any(destination.iterdir()):
+            return messagebox.askyesno(
+                "Thư mục không rỗng",
+                "Thư mục đích đã có nội dung. File cùng tên có thể bị ghi đè. Tiếp tục?",
+                parent=self.root,
+            )
+        return True
+
+    def _resolve_steam_destination(
+        self, archive: Path, destination: Path, workshop_id: str
+    ) -> None:
+        try:
+            title = fetch_steam_workshop_title(workshop_id)
+            folder_name = safe_folder_name(title, workshop_id)
+            resolved_destination = destination.parent / folder_name
+            self.events.put(
+                ("resolved", str(archive), str(resolved_destination), title)
+            )
+        except Exception as exc:
+            self.events.put(("error", str(exc), traceback.format_exc()))
+
+    def _launch_extraction(self, archive: Path, destination: Path) -> None:
+        self.progress.stop()
+        self.progress.configure(mode="indeterminate")
+        self.progress.start(12)
+        self.status_var.set("Đang kiểm tra archive và giải nén…")
         worker = threading.Thread(
             target=self._worker,
             args=(archive, destination),
@@ -277,7 +393,17 @@ class ZipExtractorApp:
             while True:
                 event = self.events.get_nowait()
                 kind = event[0]
-                if kind == "progress":
+                if kind == "resolved":
+                    _, archive_path, destination_path, title = event
+                    destination = Path(destination_path)
+                    self.destination_var.set(str(destination))
+                    self.status_var.set(f"Tên mod: {title}. Đang chuẩn bị giải nén…")
+                    if not self._confirm_overwrite(destination):
+                        self._finish()
+                        self.status_var.set("Đã hủy giải nén.")
+                        continue
+                    self._launch_extraction(Path(archive_path), destination)
+                elif kind == "progress":
                     _, done, count, byte_done, byte_total = event
                     self.progress.stop()
                     self.progress.configure(mode="determinate", maximum=max(count, 1))
@@ -304,7 +430,8 @@ class ZipExtractorApp:
                         f"{error}\n\nChi tiết kỹ thuật đã được in ra console nếu có.",
                         parent=self.root,
                     )
-                    print(details)
+                    if sys.stderr is not None:
+                        print(details, file=sys.stderr)
         except queue.Empty:
             pass
         self.root.after(120, self._poll_events)
@@ -317,6 +444,12 @@ class ZipExtractorApp:
         self.extract_button.configure(state="normal")
 
 
+def resource_path(relative_path: str) -> Path:
+    """Resolve bundled assets both from source and from a PyInstaller one-file app."""
+    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return bundle_root / relative_path
+
+
 def main() -> None:
     if tk is None:
         raise SystemExit(
@@ -324,6 +457,12 @@ def main() -> None:
             "(Python chính thức trên Windows thường đã có sẵn)."
         )
     root = tk.Tk()
+    try:
+        root.iconbitmap(default=str(resource_path("assets/zip_folder_repair.ico")))
+    except tk.TclError:
+        # The executable icon is still embedded even if the window manager
+        # doesn't support setting an ICO as the Tk window icon.
+        pass
     ZipExtractorApp(root)
     root.mainloop()
 
