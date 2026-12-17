@@ -8,7 +8,9 @@ This app uses Tkinter, included with the standard Python installer for Windows w
 
 ## Mod extraction and dashboard
 
-- Select one or more ZIP files. Each archive gets its own folder under the parent `Mods` directory you choose for that batch.
+- Select one or more ZIP files. Each archive gets its own folder under the parent `Mods` directory you choose for that batch. If an archive is renamed, its entry in the ZIP list updates immediately to the new filename. The selected Mods folder is kept after extraction and restored the next time the app opens.
+- The last naming mode, ZIP-rename setting, selected ZIP list, Mods paths, and window size are saved locally in `~/.zip_folder_repair/config.json`.
+- The desktop UI uses a sidebar and custom rounded cards, mode selectors, and switches to keep the workflow closer to a small web app.
 - If a target folder already exists, choose **Thay thế folder cũ**, **Bỏ qua ZIP này**, or **Thêm bản sao**.
 - Folder naming defaults to the mod's `Name` in the ZIP's matching `manifest.xml`; if that value is missing or unreadable, it falls back to the ZIP filename without an `_extracted` suffix. You can instead choose the ZIP filename directly or look up the Steam Workshop title from a numeric ZIP filename such as `3830180473.zip`. Steam-generated folder names include the numeric ID (for example, `Title (3830180473)`). The optional ZIP-rename checkbox works with either Steam or manifest naming and renames the original `.zip` to the selected name after extraction succeeds. Existing ZIP names are not overwritten; a numbered suffix is used when needed. Steam lookups require an internet connection. Numeric IDs are also looked up for Steam's published `time_updated` value so the dashboard can show the latest Workshop update time.
 - The `Dashboard / Log` tab reads each extracted mod's `manifest.xml` (`ID`, `Name`, `Author`, `ModVersion`) and displays the local extraction time, Steam Workshop ID and update time, downloaded `Current` version, previously installed `Old` version, and comparison status.
