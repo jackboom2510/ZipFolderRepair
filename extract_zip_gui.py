@@ -1254,7 +1254,7 @@ class ZipExtractorApp:
         )
         self.progress.pack(fill=X, pady=(0, 8))
         self.status_label = tk.Label(
-            self.status_card, textvariable=self.status_var, bg=self.colors["surface"],
+            status_card, textvariable=self.status_var, bg=self.colors["surface"],
             fg=self.colors["muted"], font=("Segoe UI", 9), anchor="w",
         )
         self.status_label.pack(fill=X)
