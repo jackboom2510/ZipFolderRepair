@@ -31,6 +31,9 @@ mods_log.jsonl
 *.tmp
 *.bak
 
+# Local-only web preview used to inspect the desktop UI
+/.ui-preview/
+
 # OS/editor files
 .DS_Store
 Thumbs.db

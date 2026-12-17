@@ -8,6 +8,7 @@ Requires only Python's standard library (including Tkinter).
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import re
@@ -612,6 +613,39 @@ def get_log_path() -> Path:
     return Path.home() / ".zip_folder_repair" / "mods_log.jsonl"
 
 
+def get_config_path() -> Path:
+    """Store app preferences next to the local activity log."""
+    return Path.home() / ".zip_folder_repair" / "config.json"
+
+
+def load_app_config(config_path: Path | None = None) -> dict:
+    path = config_path or get_config_path()
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_app_config(config: dict, config_path: Path | None = None) -> Path:
+    path = config_path or get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    try:
+        temp_path.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temp_path, path)
+    except OSError:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return path
+
+
 def append_mod_log(record: dict, log_path: Path | None = None) -> Path:
     path = log_path or get_log_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -654,39 +688,266 @@ def format_local_datetime(value) -> str:
         return str(value)
 
 
+_TkFrameBase = tk.Frame if tk is not None else object
+_TkCanvasBase = tk.Canvas if tk is not None else object
+
+
+def _rounded_polygon_points(width: int, height: int, radius: int) -> list[float]:
+    radius = min(radius, width // 2, height // 2)
+    points = [(radius, 0), (width - radius, 0)]
+    arcs = (
+        (width - radius, radius, -90, 0),
+        (width - radius, height - radius, 0, 90),
+        (radius, height - radius, 90, 180),
+        (radius, radius, 180, 270),
+    )
+    for center_x, center_y, start, end in arcs:
+        for angle in range(start, end + 1, 15):
+            radians = angle * math.pi / 180
+            points.append((
+                center_x + radius * math.cos(radians),
+                center_y + radius * math.sin(radians),
+            ))
+    return [coordinate for point in points for coordinate in point]
+
+
+class RoundedPanel(_TkFrameBase):
+    """A lightweight rounded card container drawn with a Canvas."""
+
+    def __init__(
+        self,
+        master,
+        *,
+        app_background: str,
+        surface: str,
+        border: str,
+        radius: int = 14,
+        **kwargs,
+    ):
+        if tk is None:
+            raise RuntimeError("Tkinter is required to create the desktop UI.")
+        super().__init__(master, bg=app_background, bd=0, highlightthickness=0, **kwargs)
+        self._app_background = app_background
+        self._surface = surface
+        self._border = border
+        self._radius = radius
+        self._canvas = tk.Canvas(
+            self, bg=app_background, bd=0, highlightthickness=0, takefocus=0
+        )
+        self._canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        self._canvas.bind("<Configure>", self._draw_shape)
+        self.content = tk.Frame(self, bg=surface, bd=0, highlightthickness=0)
+        self.content.pack(fill=BOTH, expand=True, padx=radius, pady=radius)
+
+    def set_colors(self, surface: str, border: str) -> None:
+        self._surface = surface
+        self._border = border
+        self.content.configure(bg=surface)
+        self._draw_shape()
+
+    def _draw_shape(self, event=None) -> None:
+        width = max(getattr(event, "width", self.winfo_width()), 1)
+        height = max(getattr(event, "height", self.winfo_height()), 1)
+        coordinates = _rounded_polygon_points(width, height, self._radius)
+        self._canvas.delete("card")
+        self._canvas.create_polygon(
+            coordinates, fill=self._surface, outline=self._border,
+            width=1, tags="card",
+        )
+
+
+class RoundedButton(_TkCanvasBase):
+    """Canvas button with a rounded fill and click/keyboard support."""
+
+    def __init__(
+        self,
+        master,
+        text: str,
+        command,
+        *,
+        width: int = 120,
+        height: int = 38,
+        canvas_background: str,
+        background: str,
+        foreground: str,
+        border: str,
+        hover_background: str,
+        radius: int = 9,
+        bold: bool = False,
+    ):
+        if tk is None:
+            raise RuntimeError("Tkinter is required to create the desktop UI.")
+        super().__init__(
+            master, width=width, height=height, bg=canvas_background,
+            bd=0, highlightthickness=0, takefocus=1,
+        )
+        self._text = text
+        self._command = command
+        self._button_width = width
+        self._button_height = height
+        self._background = background
+        self._foreground = foreground
+        self._border = border
+        self._hover_background = hover_background
+        self._radius = radius
+        self._bold = bold
+        self._enabled = True
+        self._hovered = False
+        self.bind("<Configure>", lambda _event: self._draw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Return>", self._on_click)
+        self.bind("<space>", self._on_click)
+        self._draw()
+
+    def _draw(self) -> None:
+        self.delete("all")
+        width = max(self.winfo_width(), self._button_width)
+        height = max(self.winfo_height(), self._button_height)
+        fill = self._hover_background if self._hovered and self._enabled else self._background
+        foreground = self._foreground if self._enabled else "#9A9892"
+        border = self._border if self._enabled else "#E5E3DE"
+        self.create_polygon(
+            _rounded_polygon_points(width - 1, height - 1, self._radius),
+            fill=fill, outline=border, width=1, tags="button-shape",
+        )
+        self.create_text(
+            width / 2, height / 2, text=self._text, fill=foreground,
+            font=("Segoe UI", 9, "bold" if self._bold else "normal"),
+            tags="button-label",
+        )
+
+    def _on_enter(self, _event=None) -> None:
+        self._hovered = True
+        self._draw()
+
+    def _on_leave(self, _event=None) -> None:
+        self._hovered = False
+        self._draw()
+
+    def _on_click(self, _event=None) -> None:
+        if self._enabled:
+            self._command()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
+        self.configure(cursor="hand2" if enabled else "arrow")
+        self._draw()
+
+
 class ZipExtractorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("ZIP extractor — khôi phục folder 0 byte")
-        self.root.minsize(900, 640)
+        self.root.title("ZipFolderRepair")
         self.events: queue.Queue = queue.Queue()
         self.busy = False
+        self.config_path = get_config_path()
+        self.app_config = load_app_config(self.config_path)
+        self._config_save_after = None
+        self._saved_geometry = self.app_config.get("window_geometry")
+        if not isinstance(self._saved_geometry, str) or not re.fullmatch(
+            r"\d+x\d+(?:[+-]\d+){0,2}", self._saved_geometry
+        ):
+            self._saved_geometry = None
+
+        saved_archives = self.app_config.get("archives", [])
         self.archive_paths: list[Path] = []
+        if isinstance(saved_archives, list):
+            for item in saved_archives:
+                if isinstance(item, str):
+                    candidate = Path(item).expanduser()
+                    if candidate.is_file() and candidate.suffix.lower() == ".zip":
+                        self.archive_paths.append(candidate)
+
         self.log_path = get_log_path()
         self._dashboard_signature = None
         self._tree_sort_state: dict[object, tuple[str, bool]] = {}
         self._tree_heading_texts: dict[object, dict[str, str]] = {}
         self.current_mods_root: Path | None = None
 
-        self.mods_root_var = tk.StringVar()
+        saved_mods_root = self.app_config.get("mods_root", "")
+        saved_local_root = self.app_config.get("local_mods_root") or saved_mods_root
+        if not isinstance(saved_mods_root, str):
+            saved_mods_root = ""
+        if not isinstance(saved_local_root, str):
+            saved_local_root = saved_mods_root
+        self.mods_root_var = tk.StringVar(value=saved_local_root)
         self.local_mod_status_var = tk.StringVar(value="Chọn thư mục Mods rồi nhấn Quét.")
+        if saved_local_root and Path(saved_local_root).is_dir():
+            self.current_mods_root = Path(saved_local_root).expanduser()
         for record in reversed(read_mod_log(self.log_path)):
+            if self.current_mods_root is not None:
+                break
             mod_folder = record.get("mod_folder")
             if mod_folder:
                 candidate_root = Path(mod_folder).parent
                 if candidate_root.is_dir():
                     self.current_mods_root = candidate_root
-                    self.mods_root_var.set(str(candidate_root))
+                    if not saved_local_root:
+                        self.mods_root_var.set(str(candidate_root))
                     break
-        self.destination_var = tk.StringVar()
-        self.folder_name_mode_var = tk.StringVar(value="manifest")
-        self.rename_zip_var = tk.BooleanVar(value=False)
+
+        destination = saved_mods_root or saved_local_root
+        if not destination and self.current_mods_root:
+            destination = str(self.current_mods_root)
+        self.destination_var = tk.StringVar(value=destination)
+        saved_mode = self.app_config.get("folder_name_mode", "manifest")
+        if saved_mode not in {"manifest", "steam", "archive"}:
+            saved_mode = "manifest"
+        self.folder_name_mode_var = tk.StringVar(value=saved_mode)
+        self.rename_zip_var = tk.BooleanVar(
+            value=bool(self.app_config.get("rename_zip", False))
+            and saved_mode in {"manifest", "steam"}
+        )
         self.status_var = tk.StringVar(value="Chọn file ZIP để bắt đầu.")
         self.progress_var = tk.DoubleVar(value=0)
+        self.destination_var.trace_add("write", self._queue_config_save)
+        self.mods_root_var.trace_add("write", self._queue_config_save)
 
         self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(120, self._poll_events)
         self.root.after(1500, self._schedule_dashboard_refresh)
+
+    def _queue_config_save(self, *_args) -> None:
+        if self._config_save_after is not None:
+            try:
+                self.root.after_cancel(self._config_save_after)
+            except tk.TclError:
+                pass
+        self._config_save_after = self.root.after(350, self._save_config)
+
+    def _save_config(self) -> None:
+        self._config_save_after = None
+        try:
+            geometry = self.root.winfo_geometry()
+        except tk.TclError:
+            geometry = self._saved_geometry
+        config = {
+            "mods_root": self.destination_var.get().strip(),
+            "local_mods_root": self.mods_root_var.get().strip(),
+            "folder_name_mode": self.folder_name_mode_var.get(),
+            "rename_zip": bool(self.rename_zip_var.get()),
+            "archives": [str(path) for path in self.archive_paths],
+            "window_geometry": geometry,
+        }
+        try:
+            save_app_config(config, self.config_path)
+            self.app_config = config
+        except OSError:
+            # Keep the UI usable if the user's profile directory is read-only.
+            pass
+
+    def _on_close(self) -> None:
+        if self._config_save_after is not None:
+            try:
+                self.root.after_cancel(self._config_save_after)
+            except tk.TclError:
+                pass
+            self._config_save_after = None
+        self._save_config()
+        self.root.destroy()
 
     def _configure_theme(self) -> None:
         self.colors = {
@@ -785,7 +1046,7 @@ class ZipExtractorApp:
     def _build_ui(self) -> None:
         self._configure_theme()
         self.root.title("ZipFolderRepair")
-        self.root.geometry("1180x800")
+        self.root.geometry(self._saved_geometry or "1180x800")
         self.root.minsize(1080, 720)
 
         shell = tk.Frame(self.root, bg=self.colors["app"])
@@ -840,7 +1101,7 @@ class ZipExtractorApp:
             bg=self.colors["sidebar"], fg=self.colors["muted"],
             activebackground=self.colors["selected"], activeforeground=self.colors["text"],
             relief="flat", borderwidth=0, highlightthickness=0,
-            font=("Segoe UI", 9), cursor="hand2", command=self.root.destroy,
+            font=("Segoe UI", 9), cursor="hand2", command=self._on_close,
         ).pack(side="bottom", fill=X, padx=10, pady=(0, 8))
 
         header = tk.Frame(main, bg=self.colors["app"])
@@ -868,8 +1129,16 @@ class ZipExtractorApp:
         dashboard_tab = self.pages["dashboard"]
         local_mods_tab = self.pages["mods"]
 
-        zip_frame = ttk.LabelFrame(outer, text="Tệp ZIP", style="Card.TLabelframe", padding=12)
-        zip_frame.pack(fill=X, pady=(0, 12))
+        zip_panel = RoundedPanel(
+            outer, app_background=self.colors["app"], surface=self.colors["surface"],
+            border=self.colors["border"], radius=14,
+        )
+        zip_panel.pack(fill=X, pady=(0, 12))
+        zip_frame = zip_panel.content
+        ttk.Label(zip_frame, text="Tệp ZIP", style="Card.TLabel", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        ttk.Label(zip_frame, text="Chọn một hoặc nhiều gói mod.", style="Card.TLabel").pack(
+            anchor="w", pady=(2, 8)
+        )
         list_frame = ttk.Frame(zip_frame, style="Card.TFrame")
         list_frame.pack(fill=X, pady=(0, 8))
         self.archive_listbox = tk.Listbox(
@@ -884,25 +1153,47 @@ class ZipExtractorApp:
         self.archive_listbox.configure(yscrollcommand=scrollbar.set)
         self.archive_listbox.pack(side=LEFT, fill=X, expand=True)
         scrollbar.pack(side="right", fill="y")
+        self._refresh_archive_listbox()
 
         zip_buttons = ttk.Frame(zip_frame, style="Card.TFrame")
         zip_buttons.pack(fill=X)
-        ttk.Button(zip_buttons, text="Chọn ZIP", style="Accent.TButton", command=self._browse_archives).pack(side=LEFT)
-        ttk.Button(zip_buttons, text="Bỏ mục chọn", command=self._remove_selected_archives).pack(
-            side=LEFT, padx=(8, 0)
-        )
-        ttk.Button(zip_buttons, text="Xóa tất cả", command=self._clear_archives).pack(
-            side=LEFT, padx=(8, 0)
-        )
+        RoundedButton(
+            zip_buttons, "Chọn ZIP", self._browse_archives, width=104,
+            canvas_background=self.colors["surface"], background=self.colors["accent"],
+            foreground="#FFFFFF", border=self.colors["accent"],
+            hover_background=self.colors["accent_hover"], bold=True,
+        ).pack(side=LEFT)
+        RoundedButton(
+            zip_buttons, "Bỏ mục chọn", self._remove_selected_archives, width=116,
+            canvas_background=self.colors["surface"], background=self.colors["surface"],
+            foreground=self.colors["text"], border=self.colors["border"],
+            hover_background=self.colors["selected"],
+        ).pack(side=LEFT, padx=(8, 0))
+        RoundedButton(
+            zip_buttons, "Xóa tất cả", self._clear_archives, width=96,
+            canvas_background=self.colors["surface"], background=self.colors["surface"],
+            foreground=self.colors["text"], border=self.colors["border"],
+            hover_background=self.colors["selected"],
+        ).pack(side=LEFT, padx=(8, 0))
 
+        path_panel = RoundedPanel(
+            outer, app_background=self.colors["app"], surface=self.colors["surface"],
+            border=self.colors["border"], radius=14,
+        )
+        path_panel.pack(fill=X, pady=(0, 2))
         self._path_row(
-            outer, "Thư mục Mods", self.destination_var, self._browse_destination
+            path_panel.content, "Thư mục Mods", self.destination_var, self._browse_destination
         )
-        name_options = ttk.LabelFrame(
-            outer, text="Đặt tên folder", style="Card.TLabelframe", padding=12
+        name_panel = RoundedPanel(
+            outer, app_background=self.colors["app"], surface=self.colors["surface"],
+            border=self.colors["border"], radius=14,
         )
-        name_options.pack(fill=X, pady=(10, 0))
-        self.name_mode_buttons: dict[str, tk.Button] = {}
+        name_panel.pack(fill=X, pady=(10, 0))
+        name_options = name_panel.content
+        ttk.Label(name_options, text="Đặt tên folder", style="Card.TLabel", font=("Segoe UI", 11, "bold")).pack(
+            anchor="w", pady=(0, 10)
+        )
+        self.name_mode_buttons: dict[str, dict[str, object]] = {}
         mode_specs = (
             ("manifest", "Manifest", "Ưu tiên tên mod trong manifest.xml."),
             ("steam", "Steam Workshop", "Tra theo ID và kèm ID số."),
@@ -912,14 +1203,30 @@ class ZipExtractorApp:
         mode_row.pack(fill=X, pady=(0, 10))
         for index, (mode, title, detail) in enumerate(mode_specs):
             mode_row.columnconfigure(index, weight=1, uniform="name-mode")
-            button = tk.Button(
-                mode_row, text=f"{title}\n{detail}", anchor="w", justify=LEFT,
-                wraplength=205, padx=12, pady=11, relief="flat", borderwidth=0,
-                highlightthickness=1, font=("Segoe UI", 9), cursor="hand2",
-                command=lambda selected=mode: self._select_folder_name_mode(selected),
+            panel = RoundedPanel(
+                mode_row, app_background=self.colors["surface"],
+                surface=self.colors["surface"], border=self.colors["border"], radius=10,
             )
-            button.grid(row=0, column=index, sticky="nsew", padx=(0 if index == 0 else 8, 0))
-            self.name_mode_buttons[mode] = button
+            panel.grid(row=0, column=index, sticky="nsew", padx=(0 if index == 0 else 8, 0))
+            title_label = tk.Label(
+                panel.content, text=title, anchor="w", bg=self.colors["surface"],
+                fg=self.colors["text"], font=("Segoe UI", 9, "bold"), cursor="hand2",
+            )
+            title_label.pack(fill=X)
+            detail_label = tk.Label(
+                panel.content, text=detail, anchor="w", justify=LEFT,
+                wraplength=190, bg=self.colors["surface"], fg=self.colors["muted"],
+                font=("Segoe UI", 8), cursor="hand2",
+            )
+            detail_label.pack(fill=X, pady=(4, 0))
+            self.name_mode_buttons[mode] = {
+                "panel": panel, "title": title_label, "detail": detail_label,
+            }
+            for widget in (panel, panel.content, title_label, detail_label):
+                widget.bind(
+                    "<Button-1>",
+                    lambda _event, selected=mode: self._select_folder_name_mode(selected),
+                )
         toggle_row = tk.Frame(name_options, bg=self.colors["surface"])
         toggle_row.pack(fill=X)
         self.rename_zip_toggle = tk.Canvas(
@@ -936,13 +1243,14 @@ class ZipExtractorApp:
         self.rename_zip_toggle.bind("<Button-1>", lambda _event: self._toggle_rename_zip())
         self.rename_zip_toggle_label.bind("<Button-1>", lambda _event: self._toggle_rename_zip())
 
-        self.status_card = tk.Frame(
-            outer, bg=self.colors["surface"], highlightthickness=1,
-            highlightbackground=self.colors["border"], padx=14, pady=12,
+        self.status_panel = RoundedPanel(
+            outer, app_background=self.colors["app"], surface=self.colors["surface"],
+            border=self.colors["border"], radius=12,
         )
-        self.status_card.pack(fill=X, pady=(14, 0))
+        self.status_panel.pack(fill=X, pady=(14, 0))
+        status_card = self.status_panel.content
         self.progress = ttk.Progressbar(
-            self.status_card, variable=self.progress_var, maximum=100, mode="determinate"
+            status_card, variable=self.progress_var, maximum=100, mode="determinate"
         )
         self.progress.pack(fill=X, pady=(0, 8))
         self.status_label = tk.Label(
@@ -953,8 +1261,11 @@ class ZipExtractorApp:
 
         actions = ttk.Frame(outer, style="App.TFrame")
         actions.pack(fill=X, pady=(14, 0))
-        self.extract_button = ttk.Button(
-            actions, text="Giải nén ZIP", style="Accent.TButton", command=self._start_extraction
+        self.extract_button = RoundedButton(
+            actions, "Giải nén ZIP", self._start_extraction, width=148, height=42,
+            canvas_background=self.colors["app"], background=self.colors["accent"],
+            foreground="#FFFFFF", border=self.colors["accent"],
+            hover_background=self.colors["accent_hover"], bold=True,
         )
         self.extract_button.pack(side=LEFT)
         self._build_dashboard(dashboard_tab)
@@ -986,24 +1297,27 @@ class ZipExtractorApp:
             )
 
     def _refresh_name_mode_cards(self) -> None:
-        for mode, button in self.name_mode_buttons.items():
+        for mode, widgets in self.name_mode_buttons.items():
             selected = self.folder_name_mode_var.get() == mode
-            button.configure(
-                bg=self.colors["accent_soft"] if selected else self.colors["surface"],
-                fg=self.colors["accent"] if selected else self.colors["text"],
-                activebackground=self.colors["accent_soft"] if selected else self.colors["selected"],
-                highlightbackground=self.colors["accent"] if selected else self.colors["border"],
+            surface = self.colors["accent_soft"] if selected else self.colors["surface"]
+            border = self.colors["accent"] if selected else self.colors["border"]
+            widgets["panel"].set_colors(surface, border)
+            widgets["title"].configure(
+                bg=surface, fg=self.colors["accent"] if selected else self.colors["text"]
             )
+            widgets["detail"].configure(bg=surface)
 
     def _select_folder_name_mode(self, mode: str) -> None:
         self.folder_name_mode_var.set(mode)
         self._update_rename_zip_state()
+        self._queue_config_save()
 
     def _toggle_rename_zip(self) -> None:
         if self.folder_name_mode_var.get() not in {"steam", "manifest"}:
             return
         self.rename_zip_var.set(not self.rename_zip_var.get())
         self._draw_rename_zip_toggle()
+        self._queue_config_save()
 
     def _draw_rename_zip_toggle(self) -> None:
         canvas = self.rename_zip_toggle
@@ -1086,10 +1400,11 @@ class ZipExtractorApp:
             text="Current là bản vừa tải · Old là bản đã cài trước đó.",
             style="Muted.TLabel",
         ).pack(side=LEFT)
-        ttk.Button(
-            header,
-            text="Làm mới",
-            command=lambda: self._refresh_dashboard(force=True),
+        RoundedButton(
+            header, "Làm mới", lambda: self._refresh_dashboard(force=True), width=94,
+            canvas_background=self.colors["app"], background=self.colors["surface"],
+            foreground=self.colors["text"], border=self.colors["border"],
+            hover_background=self.colors["selected"],
         ).pack(side="right")
 
         panes = ttk.Panedwindow(parent, orient="vertical")
@@ -1248,10 +1563,18 @@ class ZipExtractorApp:
         ttk.Entry(root_row, textvariable=self.mods_root_var).pack(
             side=LEFT, fill=X, expand=True, padx=(0, 8)
         )
-        ttk.Button(root_row, text="Duyệt…", command=self._browse_local_mods_root).pack(side=LEFT)
-        ttk.Button(root_row, text="Quét lại", command=self._scan_local_mods).pack(
-            side=LEFT, padx=(8, 0)
-        )
+        RoundedButton(
+            root_row, "Duyệt", self._browse_local_mods_root, width=82,
+            canvas_background=self.colors["app"], background=self.colors["surface"],
+            foreground=self.colors["text"], border=self.colors["border"],
+            hover_background=self.colors["selected"],
+        ).pack(side=LEFT)
+        RoundedButton(
+            root_row, "Quét lại", self._scan_local_mods, width=92,
+            canvas_background=self.colors["app"], background=self.colors["surface"],
+            foreground=self.colors["text"], border=self.colors["border"],
+            hover_background=self.colors["selected"],
+        ).pack(side=LEFT, padx=(8, 0))
 
         columns = (
             "mod_name", "folder_name", "manifest_id", "author", "mod_version", "manifest_status"
@@ -1356,13 +1679,17 @@ class ZipExtractorApp:
         self._refresh_dashboard()
         self.root.after(1500, self._schedule_dashboard_refresh)
 
-    @staticmethod
-    def _path_row(parent, label: str, variable: tk.StringVar, browse_command) -> None:
-        row = ttk.Frame(parent, style="App.TFrame")
-        row.pack(fill=X, pady=5)
-        ttk.Label(row, text=label, width=16, style="Muted.TLabel").pack(side=LEFT)
+    def _path_row(self, parent, label: str, variable: tk.StringVar, browse_command) -> None:
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill=X, pady=4)
+        ttk.Label(row, text=label, width=16, style="Card.TLabel").pack(side=LEFT)
         ttk.Entry(row, textvariable=variable).pack(side=LEFT, fill=X, expand=True, padx=(0, 8))
-        ttk.Button(row, text="Duyệt…", command=browse_command).pack(side=LEFT)
+        RoundedButton(
+            row, "Duyệt", browse_command, width=82,
+            canvas_background=self.colors["surface"], background=self.colors["surface"],
+            foreground=self.colors["text"], border=self.colors["border"],
+            hover_background=self.colors["selected"],
+        ).pack(side=LEFT)
 
     def _browse_archives(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -1384,6 +1711,16 @@ class ZipExtractorApp:
         self.archive_listbox.delete(0, END)
         for path in self.archive_paths:
             self.archive_listbox.insert(END, str(path))
+        self._queue_config_save()
+
+    def _apply_archive_rename(self, old_path: str, new_path: str) -> None:
+        old_key = os.path.normcase(os.path.abspath(old_path))
+        new_archive = Path(new_path)
+        self.archive_paths = [
+            new_archive if os.path.normcase(os.path.abspath(path)) == old_key else path
+            for path in self.archive_paths
+        ]
+        self._refresh_archive_listbox()
 
     def _remove_selected_archives(self) -> None:
         indices = set(self.archive_listbox.curselection())
@@ -1452,7 +1789,7 @@ class ZipExtractorApp:
         output_root = Path(destination_text).expanduser()
         self._set_current_mods_root(output_root)
         self.busy = True
-        self.extract_button.configure(state="disabled")
+        self.extract_button.set_enabled(False)
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
         self.status_var.set(f"Đang chuẩn bị {len(archives)} ZIP…")
@@ -1643,9 +1980,11 @@ class ZipExtractorApp:
 
                 if job.archive_rename_to is not None:
                     try:
-                        old_name = job.archive.name
+                        old_path = str(job.archive)
+                        new_path = str(job.archive_rename_to)
                         rename_file_without_overwrite(job.archive, job.archive_rename_to)
-                        renamed_archives.append((old_name, job.archive_rename_to.name))
+                        renamed_archives.append((old_path, new_path))
+                        self.events.put(("archive_renamed", old_path, new_path))
                     except OSError as exc:
                         self.events.put((
                             "warning",
@@ -1688,6 +2027,9 @@ class ZipExtractorApp:
                         self.status_var.set("Không có ZIP nào cần giải nén.")
                         continue
                     self._launch_extraction(jobs)
+                elif kind == "archive_renamed":
+                    _, old_path, new_path = event
+                    self._apply_archive_rename(old_path, new_path)
                 elif kind == "batch_status":
                     _, index, count, archive_name, folder_name = event
                     self.progress.stop()
@@ -1708,7 +2050,8 @@ class ZipExtractorApp:
                 elif kind == "success":
                     _, archives_done, files, total_bytes, destinations, renamed_archives = event
                     self._finish()
-                    self.destination_var.set("")
+                    for old_path, new_path in renamed_archives:
+                        self._apply_archive_rename(old_path, new_path)
                     self._refresh_dashboard(force=True)
                     if self.current_mods_root:
                         self._scan_local_mods()
@@ -1720,8 +2063,8 @@ class ZipExtractorApp:
                         preview += f"\n… và {len(destinations) - 8} folder khác"
                     if renamed_archives:
                         renamed_preview = "\n".join(
-                            f"{old_name} → {new_name}"
-                            for old_name, new_name in renamed_archives[:8]
+                            f"{Path(old_path).name} → {Path(new_path).name}"
+                            for old_path, new_path in renamed_archives[:8]
                         )
                         if len(renamed_archives) > 8:
                             renamed_preview += f"\n… và {len(renamed_archives) - 8} ZIP khác"
@@ -1753,7 +2096,7 @@ class ZipExtractorApp:
         self.progress.stop()
         self.progress.configure(mode="determinate", maximum=100)
         self.progress_var.set(0)
-        self.extract_button.configure(state="normal")
+        self.extract_button.set_enabled(True)
 
 
 def resource_path(relative_path: str) -> Path:
