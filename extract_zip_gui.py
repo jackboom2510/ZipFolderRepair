@@ -18,12 +18,15 @@ import threading
 import traceback
 import urllib.parse
 import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 try:
     import tkinter as tk
-    from tkinter import BOTH, LEFT, X, filedialog, messagebox, ttk
+    from tkinter import BOTH, END, LEFT, X, filedialog, messagebox, ttk
 except ImportError:  # Tkinter is optional on some Linux Python distributions.
     tk = None
     BOTH = LEFT = X = None
@@ -37,8 +40,17 @@ class ZipMember:
     is_directory: bool
 
 
-def fetch_steam_workshop_title(workshop_id: str) -> str:
-    """Fetch a public Workshop item's title using Steam's published-file API."""
+@dataclass
+class ExtractionJob:
+    archive: Path
+    destination: Path
+    mod_title: str | None = None
+    steam_metadata: dict = field(default_factory=dict)
+    replace_existing: bool = False
+
+
+def fetch_steam_workshop_details(workshop_id: str) -> dict:
+    """Fetch public Workshop title and last-published timestamp."""
     if not re.fullmatch(r"\d+", workshop_id):
         raise ValueError("Steam Workshop ID phải chỉ gồm chữ số.")
 
@@ -60,20 +72,41 @@ def fetch_steam_workshop_title(workshop_id: str) -> str:
             payload = json.loads(response.read().decode("utf-8"))
     except Exception as exc:
         raise RuntimeError(
-            f"Không thể lấy tên mod từ Steam (ID {workshop_id}). "
-            "Kiểm tra kết nối internet hoặc tắt tùy chọn này để dùng tên mặc định."
+            f"Không thể lấy metadata Steam cho Workshop ID {workshop_id}."
         ) from exc
 
     details = payload.get("response", {}).get("publishedfiledetails", [])
-    if not details or details[0].get("result") != 1:
+    if not details or int(details[0].get("result", 0)) != 1:
         raise RuntimeError(
             f"Steam không trả về mod hợp lệ cho Workshop ID {workshop_id}. "
             "Có thể mod không tồn tại hoặc không công khai."
         )
-    title = str(details[0].get("title", "")).strip()
+    detail = details[0]
+    title = str(detail.get("title", "")).strip()
     if not title:
         raise RuntimeError(f"Steam không trả về tên cho Workshop ID {workshop_id}.")
-    return title
+    try:
+        updated_timestamp = int(detail.get("time_updated", 0)) or None
+    except (TypeError, ValueError):
+        updated_timestamp = None
+    updated_utc = (
+        datetime.fromtimestamp(updated_timestamp, timezone.utc).isoformat(timespec="seconds")
+        if updated_timestamp
+        else None
+    )
+    updated_local = (
+        datetime.fromtimestamp(updated_timestamp, timezone.utc)
+        .astimezone()
+        .isoformat(timespec="seconds")
+        if updated_timestamp
+        else None
+    )
+    return {
+        "title": title,
+        "time_updated": updated_timestamp,
+        "updated_at_utc": updated_utc,
+        "updated_at_local": updated_local,
+    }
 
 
 def safe_folder_name(title: str, fallback: str) -> str:
@@ -89,6 +122,57 @@ def safe_folder_name(title: str, fallback: str) -> str:
     if title.split(".", 1)[0].upper() in reserved:
         title = f"_{title}"
     return title
+
+
+def prepare_extraction_jobs(
+    archive_paths: list[Path],
+    output_root: Path,
+    use_steam_title: bool,
+    progress=None,
+) -> list[ExtractionJob]:
+    """Build one non-colliding output folder per archive."""
+    metadata_cache: dict[str, dict] = {}
+    used_names: set[str] = set()
+    jobs: list[ExtractionJob] = []
+
+    for index, archive in enumerate(archive_paths, start=1):
+        workshop_id = archive.stem if re.fullmatch(r"\d+", archive.stem) else None
+        if use_steam_title and workshop_id is None:
+            raise ValueError(
+                f"Tên ZIP '{archive.name}' không phải Workshop ID dạng số."
+            )
+
+        metadata: dict = {}
+        if workshop_id:
+            if progress:
+                progress(index, len(archive_paths), archive.name)
+            if workshop_id not in metadata_cache:
+                try:
+                    metadata_cache[workshop_id] = fetch_steam_workshop_details(workshop_id)
+                except Exception as exc:
+                    metadata_cache[workshop_id] = {"lookup_error": str(exc)}
+            metadata = metadata_cache[workshop_id]
+
+        title = metadata.get("title")
+        if use_steam_title:
+            if not title:
+                raise RuntimeError(
+                    metadata.get("lookup_error")
+                    or f"Không có tên Steam cho Workshop ID {workshop_id}."
+                )
+            base_name = safe_folder_name(title, workshop_id or archive.stem)
+        else:
+            base_name = safe_folder_name(f"{archive.stem}_extracted", "extracted")
+
+        candidate = base_name
+        suffix = 2
+        while candidate.casefold() in used_names:
+            candidate = f"{base_name} ({suffix})"
+            suffix += 1
+        used_names.add(candidate.casefold())
+        jobs.append(ExtractionJob(archive, output_root / candidate, title, metadata))
+
+    return jobs
 
 
 def _safe_parts(member_name: str) -> tuple[str, ...]:
@@ -213,15 +297,180 @@ def extract_zip_recovering_folders(
     return written, total_bytes
 
 
+def find_manifest(mod_folder: Path) -> Path | None:
+    direct = mod_folder / "manifest.xml"
+    if direct.is_file():
+        return direct
+    matches = sorted(mod_folder.rglob("manifest.xml"))
+    return matches[0] if matches else None
+
+
+def parse_manifest(mod_folder: Path) -> dict:
+    """Read the common ModVersion manifest fields from an extracted mod."""
+    manifest_path = find_manifest(mod_folder)
+    if manifest_path is None:
+        return {"manifest_error": "manifest.xml not found"}
+    try:
+        root = ET.parse(manifest_path).getroot()
+        values = {
+            element.tag.rsplit("}", 1)[-1].lower(): (element.text or "").strip()
+            for element in root.iter()
+            if (element.text or "").strip()
+        }
+        return {
+            "manifest_path": str(manifest_path),
+            "manifest_id": values.get("id"),
+            "name": values.get("name"),
+            "author": values.get("author"),
+            "current_version": values.get("modversion"),
+            "manifest_error": None,
+        }
+    except (ET.ParseError, OSError) as exc:
+        return {
+            "manifest_path": str(manifest_path),
+            "manifest_error": f"Could not parse manifest.xml: {exc}",
+        }
+
+
+def scan_local_mod_directories(mods_root: Path) -> list[dict]:
+    """Scan direct mod folders and prefer manifest Name over the folder name."""
+    if not mods_root.is_dir():
+        raise FileNotFoundError(f"Mods directory does not exist: {mods_root}")
+    results: list[dict] = []
+    folders = sorted(
+        (path for path in mods_root.iterdir() if path.is_dir() and not path.is_symlink()),
+        key=lambda path: path.name.casefold(),
+    )
+    for folder in folders:
+        manifest = parse_manifest(folder)
+        manifest_name = (manifest.get("name") or "").strip()
+        display_name = manifest_name or folder.name
+        conflict = bool(manifest_name and manifest_name.casefold() != folder.name.casefold())
+        error = manifest.get("manifest_error")
+        if error == "manifest.xml not found":
+            status = "Không có manifest.xml"
+        elif error:
+            status = "Lỗi đọc manifest.xml"
+        elif conflict:
+            status = "OK — tên manifest được ưu tiên"
+        elif not manifest_name:
+            status = "OK — dùng tên folder"
+        else:
+            status = "OK"
+        results.append({
+            "mod_name": display_name,
+            "folder_name": folder.name,
+            "manifest_id": manifest.get("manifest_id"),
+            "author": manifest.get("author"),
+            "mod_version": manifest.get("current_version"),
+            "manifest_status": status,
+            "has_manifest": bool(manifest.get("manifest_path")),
+            "folder_path": str(folder),
+        })
+    return results
+
+
+def compare_mod_versions(current: str | None, latest: str | None) -> str:
+    """Compare numeric version components; latest remains Unknown without a source."""
+    if not current or not latest or latest.casefold() == "unknown":
+        return "Unknown"
+    current_parts = [int(part) for part in re.findall(r"\d+", current)]
+    latest_parts = [int(part) for part in re.findall(r"\d+", latest)]
+    if not current_parts or not latest_parts:
+        return "Unknown"
+    width = max(len(current_parts), len(latest_parts))
+    current_parts.extend([0] * (width - len(current_parts)))
+    latest_parts.extend([0] * (width - len(latest_parts)))
+    if current_parts < latest_parts:
+        return "Update available"
+    if current_parts > latest_parts:
+        return "Ahead of latest"
+    return "Up to date"
+
+
+def make_mod_log_record(job: ExtractionJob, manifest: dict) -> dict:
+    downloaded_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    workshop_id = job.archive.stem if re.fullmatch(r"\d+", job.archive.stem) else None
+    latest_version = "Unknown"
+    current_version = manifest.get("current_version")
+    return {
+        "record_id": uuid.uuid4().hex,
+        "name": manifest.get("name") or job.mod_title or job.archive.stem,
+        "author": manifest.get("author"),
+        "steam_item_id": workshop_id,
+        "steam_url": (
+            f"https://steamcommunity.com/sharedfiles/filedetails/?id={workshop_id}"
+            if workshop_id
+            else None
+        ),
+        "manifest_mod_id": manifest.get("manifest_id"),
+        "last_downloaded_at": downloaded_at,
+        "current_version": current_version,
+        "latest_version": latest_version,
+        "version_status": compare_mod_versions(current_version, latest_version),
+        "steam_title": job.steam_metadata.get("title"),
+        "steam_updated_at": job.steam_metadata.get("updated_at_local"),
+        "steam_updated_at_utc": job.steam_metadata.get("updated_at_utc"),
+        "steam_updated_timestamp": job.steam_metadata.get("time_updated"),
+        "steam_lookup_error": job.steam_metadata.get("lookup_error"),
+        "archive_path": str(job.archive),
+        "mod_folder": str(job.destination),
+        "manifest_path": manifest.get("manifest_path"),
+        "manifest_error": manifest.get("manifest_error"),
+    }
+
+
+def get_log_path() -> Path:
+    """Store the persistent log outside the selected Mods output folders."""
+    return Path.home() / ".zip_folder_repair" / "mods_log.jsonl"
+
+
+def append_mod_log(record: dict, log_path: Path | None = None) -> Path:
+    path = log_path or get_log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return path
+
+
+def read_mod_log(log_path: Path | None = None) -> list[dict]:
+    path = log_path or get_log_path()
+    if not path.is_file():
+        return []
+    records: list[dict] = []
+    with path.open("r", encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                record = json.loads(line)
+                if isinstance(record, dict):
+                    records.append(record)
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
 class ZipExtractorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("ZIP extractor — khôi phục folder 0 byte")
-        self.root.minsize(690, 370)
+        self.root.minsize(900, 640)
         self.events: queue.Queue = queue.Queue()
         self.busy = False
+        self.archive_paths: list[Path] = []
+        self.log_path = get_log_path()
+        self._dashboard_signature = None
+        self.current_mods_root: Path | None = None
 
-        self.archive_var = tk.StringVar()
+        self.mods_root_var = tk.StringVar()
+        self.local_mod_status_var = tk.StringVar(value="Chọn thư mục Mods rồi nhấn Quét.")
+        for record in reversed(read_mod_log(self.log_path)):
+            mod_folder = record.get("mod_folder")
+            if mod_folder:
+                candidate_root = Path(mod_folder).parent
+                if candidate_root.is_dir():
+                    self.current_mods_root = candidate_root
+                    self.mods_root_var.set(str(candidate_root))
+                    break
         self.destination_var = tk.StringVar()
         self.use_steam_title_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Chọn file ZIP để bắt đầu.")
@@ -229,163 +478,635 @@ class ZipExtractorApp:
 
         self._build_ui()
         self.root.after(120, self._poll_events)
+        self.root.after(1500, self._schedule_dashboard_refresh)
 
     def _build_ui(self) -> None:
-        outer = ttk.Frame(self.root, padding=18)
-        outer.pack(fill=BOTH, expand=True)
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill=BOTH, expand=True)
+        extract_tab = ttk.Frame(self.notebook, padding=18)
+        dashboard_tab = ttk.Frame(self.notebook, padding=12)
+        local_mods_tab = ttk.Frame(self.notebook, padding=12)
+        self.notebook.add(extract_tab, text="Giải nén ZIP")
+        self.notebook.add(dashboard_tab, text="Dashboard / Log")
+        self.notebook.add(local_mods_tab, text="Mods cục bộ")
+        outer = extract_tab
 
         ttk.Label(
             outer,
-            text="Giải nén ZIP có folder bị ghi thành file 0 byte",
+            text="Giải nén ZIP lỗi — hỗ trợ chọn nhiều mod",
             font=("TkDefaultFont", 14, "bold"),
         ).pack(anchor="w", pady=(0, 6))
         ttk.Label(
             outer,
             text=(
-                "Công cụ sẽ suy ra folder từ đường dẫn các mục con (ví dụ Art/file.png), "
-                "kiểm tra CRC rồi giải nén vào thư mục đích."
+                "Có thể chọn nhiều ZIP cùng lúc. Mỗi ZIP được giải nén vào folder riêng; "
+                "folder lỗi 0 byte được khôi phục. Nếu folder đích đã tồn tại, bạn có thể "
+                "thay thế, bỏ qua ZIP hoặc tạo bản sao."
             ),
-            wraplength=610,
-        ).pack(anchor="w", pady=(0, 16))
+            wraplength=700,
+        ).pack(anchor="w", pady=(0, 12))
 
-        self._path_row(outer, "File ZIP", self.archive_var, self._browse_archive)
-        self._path_row(outer, "Thư mục đích", self.destination_var, self._browse_destination)
+        zip_frame = ttk.LabelFrame(outer, text="Các file ZIP")
+        zip_frame.pack(fill=X, pady=(0, 8))
+        list_frame = ttk.Frame(zip_frame)
+        list_frame.pack(fill=X, padx=8, pady=(8, 4))
+        self.archive_listbox = tk.Listbox(
+            list_frame, height=7, selectmode=tk.EXTENDED, exportselection=False
+        )
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.archive_listbox.yview)
+        self.archive_listbox.configure(yscrollcommand=scrollbar.set)
+        self.archive_listbox.pack(side=LEFT, fill=X, expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        zip_buttons = ttk.Frame(zip_frame)
+        zip_buttons.pack(fill=X, padx=8, pady=(2, 8))
+        ttk.Button(zip_buttons, text="Chọn ZIP…", command=self._browse_archives).pack(side=LEFT)
+        ttk.Button(zip_buttons, text="Bỏ mục chọn", command=self._remove_selected_archives).pack(
+            side=LEFT, padx=(8, 0)
+        )
+        ttk.Button(zip_buttons, text="Xóa danh sách", command=self._clear_archives).pack(
+            side=LEFT, padx=(8, 0)
+        )
+
+        self._path_row(
+            outer, "Thư mục mẹ Mods", self.destination_var, self._browse_destination
+        )
         ttk.Checkbutton(
             outer,
-            text="Đặt tên folder giải nén theo tên mod trên Steam Workshop",
+            text="Đặt tên folder theo tên mod trên Steam Workshop",
             variable=self.use_steam_title_var,
         ).pack(anchor="w", pady=(8, 2))
         ttk.Label(
             outer,
             text=(
-                "Bật tùy chọn này để lấy Workshop ID từ tên file ZIP dạng 123456789.zip "
-                "và tra tên mod trên Steam. Cần kết nối internet; tên thư mục cuối cùng "
-                "sẽ thay cho phần cuối của đường dẫn đích."
+                "Workshop ID lấy từ tên ZIP dạng 123456789.zip. Cần internet để đọc tên và "
+                "thời điểm cập nhật trên Steam; mỗi ZIP được đặt trong folder riêng dưới Mods. "
+                "Chọn thư mục mẹ Mods cho từng batch."
             ),
-            wraplength=640,
+            wraplength=700,
         ).pack(anchor="w", padx=(4, 0))
 
         self.progress = ttk.Progressbar(outer, variable=self.progress_var, maximum=100, mode="determinate")
         self.progress.pack(fill=X, pady=(16, 6))
-        ttk.Label(outer, textvariable=self.status_var).pack(anchor="w")
+        ttk.Label(outer, textvariable=self.status_var, wraplength=700).pack(anchor="w")
 
         bottom = ttk.Frame(outer)
-        bottom.pack(fill=X, pady=(18, 0))
+        bottom.pack(fill=X, pady=(16, 0))
         self.extract_button = ttk.Button(bottom, text="Giải nén", command=self._start_extraction)
         self.extract_button.pack(side=LEFT)
         ttk.Button(bottom, text="Thoát", command=self.root.destroy).pack(side=LEFT, padx=(8, 0))
+        self._build_dashboard(dashboard_tab)
+        self._refresh_dashboard(force=True)
+        self._build_local_mods_ui(local_mods_tab)
+        if self.current_mods_root and self.current_mods_root.is_dir():
+            self._scan_local_mods()
+
+    def _build_dashboard(self, parent) -> None:
+        header = ttk.Frame(parent)
+        header.pack(fill=X, pady=(0, 8))
+        ttk.Label(
+            header,
+            text="Quản lý phiên bản mod",
+            font=("TkDefaultFont", 14, "bold"),
+        ).pack(side=LEFT)
+        ttk.Button(
+            header,
+            text="Làm mới",
+            command=lambda: self._refresh_dashboard(force=True),
+        ).pack(side="right")
+        ttk.Label(
+            parent,
+            text="Latest version hiện là Unknown nếu chưa có nguồn version mới; Steam chỉ cung cấp thời điểm cập nhật Workshop.",
+            wraplength=940,
+        ).pack(anchor="w", pady=(0, 6))
+
+        panes = ttk.Panedwindow(parent, orient="vertical")
+        panes.pack(fill=BOTH, expand=True)
+        table_frame = ttk.Frame(panes)
+        log_frame = ttk.Frame(panes)
+        panes.add(table_frame, weight=3)
+        panes.add(log_frame, weight=2)
+
+        columns = (
+            "record_id", "name", "author", "steam_item_id", "manifest_mod_id",
+            "last_downloaded_at", "current_version", "latest_version",
+            "version_status", "steam_updated_at",
+        )
+        self.dashboard_tree = ttk.Treeview(
+            table_frame, columns=columns, show="headings", height=12
+        )
+        headings = {
+            "record_id": ("Log ID", 95),
+            "name": ("Mod", 220),
+            "author": ("Author", 120),
+            "steam_item_id": ("Workshop ID", 105),
+            "manifest_mod_id": ("Manifest ID", 120),
+            "last_downloaded_at": ("Last downloaded", 175),
+            "current_version": ("Current", 100),
+            "latest_version": ("Latest", 90),
+            "version_status": ("Status", 130),
+            "steam_updated_at": ("Steam Workshop updated", 180),
+        }
+        for column, (title, width) in headings.items():
+            self.dashboard_tree.heading(column, text=title)
+            self.dashboard_tree.column(column, width=width, minwidth=75, stretch=False)
+        tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.dashboard_tree.yview)
+        tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.dashboard_tree.xview)
+        self.dashboard_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
+        self.dashboard_tree.grid(row=0, column=0, sticky="nsew")
+        tree_y.grid(row=0, column=1, sticky="ns")
+        tree_x.grid(row=1, column=0, sticky="ew")
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+        self.dashboard_tree.tag_configure("unknown", foreground="#9a6700")
+        self.dashboard_tree.tag_configure("updated", foreground="#b42318")
+        self.dashboard_tree.tag_configure("current", foreground="#16794b")
+
+        ttk.Label(log_frame, text="Log hoạt động (tự làm mới khi log thay đổi)").pack(
+            anchor="w", pady=(8, 4)
+        )
+        text_frame = ttk.Frame(log_frame)
+        text_frame.pack(fill=BOTH, expand=True)
+        self.dashboard_log_text = tk.Text(text_frame, height=10, wrap="none", state="disabled")
+        log_y = ttk.Scrollbar(text_frame, orient="vertical", command=self.dashboard_log_text.yview)
+        log_x = ttk.Scrollbar(text_frame, orient="horizontal", command=self.dashboard_log_text.xview)
+        self.dashboard_log_text.configure(yscrollcommand=log_y.set, xscrollcommand=log_x.set)
+        self.dashboard_log_text.grid(row=0, column=0, sticky="nsew")
+        log_y.grid(row=0, column=1, sticky="ns")
+        log_x.grid(row=1, column=0, sticky="ew")
+        text_frame.rowconfigure(0, weight=1)
+        text_frame.columnconfigure(0, weight=1)
+
+        self.dashboard_status_var = tk.StringVar(value=f"Log: {self.log_path}")
+        ttk.Label(parent, textvariable=self.dashboard_status_var, wraplength=940).pack(
+            anchor="w", pady=(6, 0)
+        )
+
+    def _refresh_dashboard(self, force: bool = False) -> None:
+        try:
+            stat_result = self.log_path.stat()
+            signature = (stat_result.st_mtime_ns, stat_result.st_size)
+        except OSError:
+            signature = None
+        if not force and signature == self._dashboard_signature:
+            return
+        self._dashboard_signature = signature
+
+        try:
+            records = read_mod_log(self.log_path)
+        except OSError as exc:
+            records = []
+            self.dashboard_status_var.set(f"Không đọc được log {self.log_path}: {exc}")
+
+        latest_by_mod: dict[str, dict] = {}
+        for record in records:
+            key = (
+                record.get("steam_item_id")
+                or record.get("manifest_mod_id")
+                or record.get("name")
+                or record.get("record_id")
+            )
+            latest_by_mod[str(key)] = record
+        rows = sorted(
+            latest_by_mod.values(),
+            key=lambda record: record.get("last_downloaded_at") or "",
+            reverse=True,
+        )
+        for item in self.dashboard_tree.get_children():
+            self.dashboard_tree.delete(item)
+        for record in rows:
+            status = record.get("version_status") or "Unknown"
+            tag = "unknown"
+            if status == "Up to date":
+                tag = "current"
+            elif status in {"Update available", "Ahead of latest"}:
+                tag = "updated"
+            values = (
+                record.get("record_id") or "Unknown",
+                record.get("name") or "Unknown",
+                record.get("author") or "Unknown",
+                record.get("steam_item_id") or "Unknown",
+                record.get("manifest_mod_id") or "Unknown",
+                record.get("last_downloaded_at") or "Unknown",
+                record.get("current_version") or "Unknown",
+                record.get("latest_version") or "Unknown",
+                status,
+                record.get("steam_updated_at") or "Unknown",
+            )
+            self.dashboard_tree.insert("", END, values=values, tags=(tag,))
+
+        self.dashboard_log_text.configure(state="normal")
+        self.dashboard_log_text.delete("1.0", END)
+        for record in records[-200:]:
+            line = (
+                f"{record.get('last_downloaded_at') or '?'} | "
+                f"{record.get('name') or 'Unknown'} by {record.get('author') or 'Unknown'} | "
+                f"Workshop {record.get('steam_item_id') or 'Unknown'} | "
+                f"version {record.get('current_version') or 'Unknown'} → "
+                f"{record.get('latest_version') or 'Unknown'} "
+                f"[{record.get('version_status') or 'Unknown'}] | "
+                f"Steam updated {record.get('steam_updated_at') or 'Unknown'}"
+            )
+            if record.get("manifest_error"):
+                line += f" | {record['manifest_error']}"
+            if record.get("steam_lookup_error"):
+                line += f" | Steam lookup: {record['steam_lookup_error']}"
+            self.dashboard_log_text.insert(END, line + "\n")
+        self.dashboard_log_text.configure(state="disabled")
+        self.dashboard_log_text.see(END)
+        self.dashboard_status_var.set(
+            f"{len(rows)} mod • {len(records)} log entries • {self.log_path}"
+        )
+
+    def _build_local_mods_ui(self, parent) -> None:
+        ttk.Label(
+            parent,
+            text="Quản lý Mods cục bộ",
+            font=("TkDefaultFont", 14, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(
+            parent,
+            text=(
+                "Quét các thư mục con trực tiếp trong thư mục Mods. Nếu manifest.xml có Name, "
+                "tên đó được ưu tiên hiển thị; cột Tên thư mục luôn giữ tên trên ổ đĩa."
+            ),
+            wraplength=940,
+        ).pack(anchor="w", pady=(0, 10))
+
+        root_row = ttk.Frame(parent)
+        root_row.pack(fill=X, pady=(0, 8))
+        ttk.Label(root_row, text="Thư mục Mods", width=18).pack(side=LEFT)
+        ttk.Entry(root_row, textvariable=self.mods_root_var).pack(
+            side=LEFT, fill=X, expand=True, padx=(0, 8)
+        )
+        ttk.Button(root_row, text="Duyệt…", command=self._browse_local_mods_root).pack(side=LEFT)
+        ttk.Button(root_row, text="Quét lại", command=self._scan_local_mods).pack(
+            side=LEFT, padx=(8, 0)
+        )
+
+        columns = (
+            "mod_name", "folder_name", "manifest_id", "author", "mod_version", "manifest_status"
+        )
+        table_frame = ttk.Frame(parent)
+        table_frame.pack(fill=BOTH, expand=True)
+        self.local_mod_tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=20)
+        definitions = {
+            "mod_name": ("Tên mod (ưu tiên manifest)", 260),
+            "folder_name": ("Tên thư mục", 220),
+            "manifest_id": ("Manifest ID", 150),
+            "author": ("Author", 180),
+            "mod_version": ("ModVersion", 120),
+            "manifest_status": ("Manifest", 190),
+        }
+        for column, (label, width) in definitions.items():
+            self.local_mod_tree.heading(column, text=label)
+            self.local_mod_tree.column(column, width=width, minwidth=90, stretch=False)
+        tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.local_mod_tree.yview)
+        tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.local_mod_tree.xview)
+        self.local_mod_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
+        self.local_mod_tree.grid(row=0, column=0, sticky="nsew")
+        tree_y.grid(row=0, column=1, sticky="ns")
+        tree_x.grid(row=1, column=0, sticky="ew")
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+        self.local_mod_tree.tag_configure("missing", foreground="#9a6700")
+        self.local_mod_tree.tag_configure("error", foreground="#b42318")
+        self.local_mod_tree.tag_configure("name-conflict", foreground="#7a4e00")
+        ttk.Label(parent, textvariable=self.local_mod_status_var, wraplength=940).pack(
+            anchor="w", pady=(6, 0)
+        )
+
+    def _set_current_mods_root(self, root: Path, scan: bool = False) -> None:
+        self.current_mods_root = Path(root).expanduser()
+        self.mods_root_var.set(str(self.current_mods_root))
+        if scan and hasattr(self, "local_mod_tree"):
+            self._scan_local_mods()
+
+    def _browse_local_mods_root(self) -> None:
+        initial = self.mods_root_var.get().strip() or str(Path.home())
+        path = filedialog.askdirectory(
+            title="Chọn thư mục Mods cần quét", initialdir=initial, mustexist=True
+        )
+        if path:
+            self._set_current_mods_root(Path(path), scan=True)
+
+    def _scan_local_mods(self) -> None:
+        root_text = self.mods_root_var.get().strip()
+        if not root_text:
+            messagebox.showinfo(
+                "Chưa chọn Mods", "Hãy chọn thư mục Mods cần quét.", parent=self.root
+            )
+            return
+        root = Path(root_text).expanduser()
+        if not root.is_dir():
+            messagebox.showerror(
+                "Không tìm thấy thư mục",
+                f"Thư mục Mods không tồn tại hoặc không truy cập được:\n{root}",
+                parent=self.root,
+            )
+            return
+        self.current_mods_root = root
+        for item in self.local_mod_tree.get_children():
+            self.local_mod_tree.delete(item)
+
+        try:
+            rows = scan_local_mod_directories(root)
+        except OSError as exc:
+            messagebox.showerror(
+                "Không thể quét Mods", f"Không đọc được thư mục {root}: {exc}", parent=self.root
+            )
+            return
+        for row in rows:
+            status = row["manifest_status"]
+            if status.startswith("Không có"):
+                tag = "missing"
+            elif status.startswith("Lỗi"):
+                tag = "error"
+            elif "ưu tiên" in status:
+                tag = "name-conflict"
+            else:
+                tag = ""
+            values = (
+                row["mod_name"],
+                row["folder_name"],
+                row.get("manifest_id") or "Unknown",
+                row.get("author") or "Unknown",
+                row.get("mod_version") or "Unknown",
+                status,
+            )
+            self.local_mod_tree.insert("", END, values=values, tags=(tag,) if tag else ())
+
+        manifest_count = sum(1 for row in rows if row["has_manifest"])
+        self.local_mod_status_var.set(
+            f"Đã quét {len(rows)} folder trong {root} • {manifest_count} có manifest.xml"
+        )
+
+    def _schedule_dashboard_refresh(self) -> None:
+        self._refresh_dashboard()
+        self.root.after(1500, self._schedule_dashboard_refresh)
 
     @staticmethod
     def _path_row(parent, label: str, variable: tk.StringVar, browse_command) -> None:
         row = ttk.Frame(parent)
         row.pack(fill=X, pady=5)
-        ttk.Label(row, text=label, width=15).pack(side=LEFT)
+        ttk.Label(row, text=label, width=22).pack(side=LEFT)
         ttk.Entry(row, textvariable=variable).pack(side=LEFT, fill=X, expand=True, padx=(0, 8))
         ttk.Button(row, text="Duyệt…", command=browse_command).pack(side=LEFT)
 
-    def _browse_archive(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Chọn file ZIP",
+    def _browse_archives(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Chọn một hoặc nhiều file ZIP",
             filetypes=(("ZIP archives", "*.zip"), ("All files", "*.*")),
         )
-        if path:
-            self.archive_var.set(path)
-            archive = Path(path)
-            self.destination_var.set(str(archive.with_name(f"{archive.stem}_extracted")))
+        if not paths:
+            return
+        existing = {os.path.normcase(str(path.resolve())) for path in self.archive_paths}
+        for item in paths:
+            path = Path(item).expanduser()
+            key = os.path.normcase(str(path.resolve()))
+            if key not in existing:
+                self.archive_paths.append(path)
+                existing.add(key)
+        self._refresh_archive_listbox()
+
+    def _refresh_archive_listbox(self) -> None:
+        self.archive_listbox.delete(0, END)
+        for path in self.archive_paths:
+            self.archive_listbox.insert(END, str(path))
+
+    def _remove_selected_archives(self) -> None:
+        indices = set(self.archive_listbox.curselection())
+        if indices:
+            self.archive_paths = [
+                path for index, path in enumerate(self.archive_paths) if index not in indices
+            ]
+            self._refresh_archive_listbox()
+
+    def _clear_archives(self) -> None:
+        self.archive_paths.clear()
+        self._refresh_archive_listbox()
 
     def _browse_destination(self) -> None:
-        path = filedialog.askdirectory(title="Chọn thư mục đích", mustexist=False)
+        path = filedialog.askdirectory(title="Chọn thư mục mẹ Mods cho batch này", mustexist=True)
         if path:
             self.destination_var.set(path)
+            self._set_current_mods_root(Path(path), scan=True)
 
     def _start_extraction(self) -> None:
         if self.busy:
             return
-        archive_text = self.archive_var.get().strip()
-        destination_text = self.destination_var.get().strip()
-        if not archive_text:
-            messagebox.showerror("Thiếu file ZIP", "Hãy chọn một file ZIP tồn tại.", parent=self.root)
-            return
-        if not destination_text:
-            messagebox.showerror("Thiếu thư mục đích", "Hãy chọn thư mục đích.", parent=self.root)
-            return
-        archive = Path(archive_text).expanduser()
-        destination = Path(destination_text).expanduser()
-        if not archive.is_file():
-            messagebox.showerror("Thiếu file ZIP", "Hãy chọn một file ZIP tồn tại.", parent=self.root)
-            return
-
-        use_steam_title = self.use_steam_title_var.get()
-        if use_steam_title and not re.fullmatch(r"\d+", archive.stem):
+        if not self.archive_paths:
             messagebox.showerror(
-                "Không nhận diện được Workshop ID",
-                "Khi bật tùy chọn tên Steam, tên ZIP phải là Workshop ID dạng số, "
-                "ví dụ 3830180473.zip.",
-                parent=self.root,
+                "Chưa chọn ZIP", "Hãy chọn một hoặc nhiều file ZIP trước.", parent=self.root
+            )
+            return
+        destination_text = self.destination_var.get().strip()
+        archives = list(self.archive_paths)
+        if not destination_text:
+            selected_folder = filedialog.askdirectory(
+                title="Chọn thư mục mẹ Mods cho batch này",
+                initialdir=str(archives[0].parent),
+                mustexist=True,
+            )
+            if not selected_folder:
+                return
+            destination_text = selected_folder
+            self.destination_var.set(selected_folder)
+
+        missing = [str(path) for path in archives if not path.is_file()]
+        non_zip = [str(path) for path in archives if path.suffix.lower() != ".zip"]
+        if missing or non_zip:
+            details = missing[0] if missing else non_zip[0]
+            messagebox.showerror(
+                "File không hợp lệ", f"Không tìm thấy file ZIP hợp lệ:\n{details}", parent=self.root
             )
             return
 
+        use_steam_title = self.use_steam_title_var.get()
+        if use_steam_title:
+            invalid = [path.name for path in archives if not re.fullmatch(r"\d+", path.stem)]
+            if invalid:
+                messagebox.showerror(
+                    "Không nhận diện được Workshop ID",
+                    "Khi bật tên Steam, tên từng ZIP phải là ID số, ví dụ "
+                    f"3830180473.zip. File không hợp lệ: {invalid[0]}",
+                    parent=self.root,
+                )
+                return
+
+        output_root = Path(destination_text).expanduser()
+        self._set_current_mods_root(output_root)
         self.busy = True
         self.extract_button.configure(state="disabled")
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
-        if use_steam_title:
-            self.status_var.set(f"Đang lấy tên mod từ Steam (ID {archive.stem})…")
-            worker = threading.Thread(
-                target=self._resolve_steam_destination,
-                args=(archive, destination, archive.stem),
-                daemon=True,
-            )
-            worker.start()
-            return
-
-        if not self._confirm_overwrite(destination):
-            self._finish()
-            return
-        self._launch_extraction(archive, destination)
-
-    def _confirm_overwrite(self, destination: Path) -> bool:
-        if destination.exists() and destination.is_dir() and any(destination.iterdir()):
-            return messagebox.askyesno(
-                "Thư mục không rỗng",
-                "Thư mục đích đã có nội dung. File cùng tên có thể bị ghi đè. Tiếp tục?",
-                parent=self.root,
-            )
-        return True
-
-    def _resolve_steam_destination(
-        self, archive: Path, destination: Path, workshop_id: str
-    ) -> None:
-        try:
-            title = fetch_steam_workshop_title(workshop_id)
-            folder_name = safe_folder_name(title, workshop_id)
-            resolved_destination = destination.parent / folder_name
-            self.events.put(
-                ("resolved", str(archive), str(resolved_destination), title)
-            )
-        except Exception as exc:
-            self.events.put(("error", str(exc), traceback.format_exc()))
-
-    def _launch_extraction(self, archive: Path, destination: Path) -> None:
-        self.progress.stop()
-        self.progress.configure(mode="indeterminate")
-        self.progress.start(12)
-        self.status_var.set("Đang kiểm tra archive và giải nén…")
+        self.status_var.set(f"Đang chuẩn bị {len(archives)} ZIP…")
         worker = threading.Thread(
-            target=self._worker,
-            args=(archive, destination),
+            target=self._prepare_worker,
+            args=(archives, output_root, use_steam_title),
             daemon=True,
         )
         worker.start()
 
-    def _worker(self, archive: Path, destination: Path) -> None:
+    def _prepare_worker(
+        self, archives: list[Path], output_root: Path, use_steam_title: bool
+    ) -> None:
         try:
-            def report(done: int, count: int, byte_done: int, byte_total: int) -> None:
-                self.events.put(("progress", done, count, byte_done, byte_total))
+            def report(index: int, count: int, archive_name: str) -> None:
+                self.events.put(("prepare_progress", index, count, archive_name))
 
-            files, total_bytes = extract_zip_recovering_folders(archive, destination, report)
-            self.events.put(("success", files, total_bytes, str(destination)))
-        except Exception as exc:  # Show actionable errors in the GUI.
+            jobs = prepare_extraction_jobs(
+                archives, output_root, use_steam_title, report
+            )
+            self.events.put(("prepared", jobs))
+        except Exception as exc:
+            self.events.put(("error", str(exc), traceback.format_exc()))
+
+    def _ask_duplicate_action(self, job: ExtractionJob) -> str:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Folder đích đã tồn tại")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.grab_set()
+        choice = {"value": "skip"}
+
+        ttk.Label(
+            dialog,
+            text=(
+                f"Folder đích cho {job.archive.name} đã tồn tại:\n\n"
+                f"{job.destination}\n\nBạn muốn xử lý thế nào?"
+            ),
+            justify="left",
+            wraplength=500,
+            padding=16,
+        ).pack(fill=X)
+        buttons = ttk.Frame(dialog, padding=(12, 0, 12, 12))
+        buttons.pack(fill=X)
+
+        def choose(action: str) -> None:
+            choice["value"] = action
+            dialog.destroy()
+
+        ttk.Button(
+            buttons,
+            text="Thay thế folder cũ",
+            command=lambda: choose("replace"),
+        ).pack(side=LEFT)
+        ttk.Button(
+            buttons,
+            text="Bỏ qua ZIP này",
+            command=lambda: choose("skip"),
+        ).pack(side=LEFT, padx=(6, 0))
+        ttk.Button(
+            buttons,
+            text="Thêm bản sao",
+            command=lambda: choose("copy"),
+        ).pack(side=LEFT, padx=(6, 0))
+        ttk.Button(
+            buttons,
+            text="Hủy toàn bộ",
+            command=lambda: choose("cancel"),
+        ).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", lambda: choose("skip"))
+        dialog.wait_window()
+        return choice["value"]
+
+    def _resolve_conflicts(self, jobs: list[ExtractionJob]) -> list[ExtractionJob] | None:
+        def key(path: Path) -> str:
+            return os.path.normcase(os.path.abspath(path))
+
+        planned = {key(job.destination) for job in jobs}
+        reserved: set[str] = set()
+        resolved: list[ExtractionJob] = []
+        for job in jobs:
+            destination = job.destination
+            destination_key = key(destination)
+            collision = destination.exists() or destination_key in reserved
+            if collision:
+                action = self._ask_duplicate_action(job)
+                if action == "cancel":
+                    return None
+                if action == "skip":
+                    continue
+                if action == "copy":
+                    original_key = destination_key
+                    suffix = 1
+                    while True:
+                        copy_label = " (copy)" if suffix == 1 else f" (copy {suffix})"
+                        candidate = destination.with_name(destination.name + copy_label)
+                        candidate_key = key(candidate)
+                        if (
+                            not candidate.exists()
+                            and candidate_key not in reserved
+                            and candidate_key not in planned
+                        ):
+                            destination = candidate
+                            destination_key = candidate_key
+                            break
+                        suffix += 1
+                elif action == "replace":
+                    if destination.is_symlink():
+                        raise ValueError(
+                            f"Từ chối thay thế symlink để tránh xóa ngoài ý muốn: {destination}"
+                        )
+                    job.replace_existing = True
+
+            job.destination = destination
+            reserved.add(destination_key)
+            resolved.append(job)
+        return resolved
+
+    def _launch_extraction(self, jobs: list[ExtractionJob]) -> None:
+        self.progress.stop()
+        self.progress.configure(mode="indeterminate")
+        self.progress.start(12)
+        self.status_var.set(f"Đang giải nén {len(jobs)} ZIP…")
+        worker = threading.Thread(target=self._worker_batch, args=(jobs,), daemon=True)
+        worker.start()
+
+    def _worker_batch(self, jobs: list[ExtractionJob]) -> None:
+        total_files = 0
+        total_bytes = 0
+        try:
+            for archive_index, job in enumerate(jobs, start=1):
+                self.events.put((
+                    "batch_status", archive_index, len(jobs),
+                    job.archive.name, job.destination.name,
+                ))
+
+                def report(done: int, count: int, byte_done: int, byte_total: int) -> None:
+                    self.events.put((
+                        "progress", archive_index, len(jobs), done, count,
+                        byte_done, byte_total,
+                    ))
+
+                try:
+                    if job.replace_existing and job.destination.exists():
+                        if job.destination.is_symlink():
+                            raise ValueError("Không thay thế symlink an toàn.")
+                        if job.destination.is_dir():
+                            shutil.rmtree(job.destination)
+                        else:
+                            job.destination.unlink()
+                    files, size = extract_zip_recovering_folders(
+                        job.archive, job.destination, report
+                    )
+                except Exception as exc:
+                    raise RuntimeError(f"Lỗi ở ZIP {job.archive.name}: {exc}") from exc
+                total_files += files
+                total_bytes += size
+                manifest = parse_manifest(job.destination)
+                record = make_mod_log_record(job, manifest)
+                try:
+                    append_mod_log(record, self.log_path)
+                except OSError as exc:
+                    self.events.put((
+                        "warning",
+                        f"Đã giải nén {job.archive.name} nhưng không ghi được log: {exc}",
+                    ))
+            destinations = [str(job.destination) for job in jobs]
+            self.events.put(("success", len(jobs), total_files, total_bytes, destinations))
+        except Exception as exc:
             self.events.put(("error", str(exc), traceback.format_exc()))
 
     def _poll_events(self) -> None:
@@ -393,38 +1114,70 @@ class ZipExtractorApp:
             while True:
                 event = self.events.get_nowait()
                 kind = event[0]
-                if kind == "resolved":
-                    _, archive_path, destination_path, title = event
-                    destination = Path(destination_path)
-                    self.destination_var.set(str(destination))
-                    self.status_var.set(f"Tên mod: {title}. Đang chuẩn bị giải nén…")
-                    if not self._confirm_overwrite(destination):
+                if kind == "prepare_progress":
+                    _, index, count, archive_name = event
+                    self.status_var.set(
+                        f"Đang đọc metadata Workshop {index}/{count}: {archive_name}…"
+                    )
+                elif kind == "prepared":
+                    jobs = event[1]
+                    self.status_var.set(f"Đã chuẩn bị {len(jobs)} ZIP; đang kiểm tra folder đích…")
+                    try:
+                        jobs = self._resolve_conflicts(jobs)
+                    except Exception as exc:
                         self._finish()
-                        self.status_var.set("Đã hủy giải nén.")
+                        messagebox.showerror("Không xử lý được trùng lặp", str(exc), parent=self.root)
                         continue
-                    self._launch_extraction(Path(archive_path), destination)
+                    if jobs is None:
+                        self._finish()
+                        self.status_var.set("Đã hủy toàn bộ.")
+                        continue
+                    if not jobs:
+                        self._finish()
+                        self.status_var.set("Không có ZIP nào cần giải nén.")
+                        continue
+                    self._launch_extraction(jobs)
+                elif kind == "batch_status":
+                    _, index, count, archive_name, folder_name = event
+                    self.progress.stop()
+                    self.progress.configure(mode="indeterminate")
+                    self.progress.start(12)
+                    self.status_var.set(
+                        f"ZIP {index}/{count}: {archive_name} → {folder_name}"
+                    )
                 elif kind == "progress":
-                    _, done, count, byte_done, byte_total = event
+                    _, index, total, done, count, byte_done, byte_total = event
                     self.progress.stop()
                     self.progress.configure(mode="determinate", maximum=max(count, 1))
                     self.progress_var.set(done)
                     self.status_var.set(
-                        f"Đang giải nén: {done}/{count} file — "
+                        f"ZIP {index}/{total}: {done}/{count} file — "
                         f"{byte_done:,}/{byte_total:,} byte"
                     )
                 elif kind == "success":
-                    _, files, total_bytes, destination = event
+                    _, archives_done, files, total_bytes, destinations = event
                     self._finish()
-                    self.status_var.set(f"Hoàn tất: {files} file, {total_bytes:,} byte.")
+                    self.destination_var.set("")
+                    self._refresh_dashboard(force=True)
+                    if self.current_mods_root:
+                        self._scan_local_mods()
+                    self.status_var.set(
+                        f"Hoàn tất: {archives_done} ZIP, {files} file, {total_bytes:,} byte."
+                    )
+                    preview = "\n".join(destinations[:8])
+                    if len(destinations) > 8:
+                        preview += f"\n… và {len(destinations) - 8} folder khác"
                     messagebox.showinfo(
                         "Giải nén hoàn tất",
-                        f"Đã giải nén {files} file vào:\n{destination}",
+                        f"Đã giải nén {archives_done} ZIP ({files} file) vào:\n\n{preview}",
                         parent=self.root,
                     )
+                elif kind == "warning":
+                    messagebox.showwarning("Cảnh báo log", event[1], parent=self.root)
                 elif kind == "error":
                     _, error, details = event
                     self._finish()
-                    self.status_var.set("Không thể giải nén archive.")
+                    self.status_var.set("Không thể hoàn tất thao tác ZIP.")
                     messagebox.showerror(
                         "Lỗi giải nén",
                         f"{error}\n\nChi tiết kỹ thuật đã được in ra console nếu có.",
