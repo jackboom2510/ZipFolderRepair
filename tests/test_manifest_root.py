@@ -65,7 +65,11 @@ class ManifestRootExtractionTests(unittest.TestCase):
         self.assertEqual(filter_latin_text("한글/Korean! [Test]"), "Korean [Test]")
         self.assertEqual(filter_latin_text("中文 Mod (Latin 内容)"), "Mod (Latin)")
         self.assertEqual(filter_latin_text("Mod (中文) [한글]"), "Mod")
-        self.assertEqual(filter_latin_text("Mod [A/B]"), "Mod [A B]")
+        self.assertEqual(filter_latin_text("Mod [A/B!]"), "Mod [A/B!]")
+        self.assertEqual(filter_latin_text("Mod (A/B [C!])"), "Mod (A/B [C!])")
+        self.assertEqual(filter_latin_text("Mod/Title [A/B!]"), "Mod Title [A/B!]")
+        self.assertEqual(filter_latin_text("中文 Mod-name 42"), "Mod-name 42")
+        self.assertEqual(filter_latin_text("Mod - Name"), "Mod Name")
         self.assertEqual(
             sortable_column_key("中文Mod 12", "name", latin_only=True),
             sortable_column_key("Mod 12", "name", latin_only=False),
