@@ -722,7 +722,25 @@ def filter_latin_text(value: str) -> str:
         flush_plain()
         return re.sub(r"\s+", " ", " ".join(part for part in output if part)).strip()
 
-    return render(root)
+    filtered = render(root)
+    while len(filtered) >= 2 and filtered[0] in opening_to_closing:
+        expected_closing = opening_to_closing[filtered[0]]
+        bracket_stack = [expected_closing]
+        matching_close = None
+        for index, character in enumerate(filtered[1:], start=1):
+            if character in opening_to_closing:
+                bracket_stack.append(opening_to_closing[character])
+            elif character in closing_to_opening:
+                if not bracket_stack or character != bracket_stack[-1]:
+                    break
+                bracket_stack.pop()
+                if not bracket_stack:
+                    matching_close = index
+                    break
+        if matching_close != len(filtered) - 1:
+            break
+        filtered = filtered[1:-1].strip()
+    return filtered
 
 def display_mod_name(name: str, filter_latin: bool = False) -> str:
     """Filter the display name only; preserve the source if no Latin text remains."""

@@ -68,6 +68,9 @@ class ManifestRootExtractionTests(unittest.TestCase):
         self.assertEqual(filter_latin_text("Mod [A/B!]"), "Mod [A/B!]")
         self.assertEqual(filter_latin_text("Mod (A/B [C!])"), "Mod (A/B [C!])")
         self.assertEqual(filter_latin_text("Mod/Title [A/B!]"), "Mod Title [A/B!]")
+        self.assertEqual(filter_latin_text("(Mod)"), "Mod")
+        self.assertEqual(filter_latin_text("[Mod (v2)]"), "Mod (v2)")
+        self.assertEqual(filter_latin_text("[Mod] version"), "[Mod] version")
         self.assertEqual(filter_latin_text("中文 Mod-name 42"), "Mod-name 42")
         self.assertEqual(filter_latin_text("Mod - Name"), "Mod Name")
         self.assertEqual(
