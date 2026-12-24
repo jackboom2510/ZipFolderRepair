@@ -3,7 +3,12 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from extract_zip_gui import extract_zip_recovering_folders, parse_manifest
+from extract_zip_gui import (
+    extract_zip_recovering_folders,
+    parse_manifest,
+    remove_han_characters,
+    sortable_column_key,
+)
 
 
 class ManifestRootExtractionTests(unittest.TestCase):
@@ -52,6 +57,13 @@ class ManifestRootExtractionTests(unittest.TestCase):
 
             self.assertTrue((destination / "MANIFEST.XML").is_file())
             self.assertEqual(parse_manifest(destination)["name"], "Case Test")
+
+    def test_han_filter_preserves_latin_and_sorting_text(self) -> None:
+        self.assertEqual(remove_han_characters("中文 Mod Café 42"), "Mod Café 42")
+        self.assertEqual(
+            sortable_column_key("中文Mod 12", "name", latin_only=True),
+            sortable_column_key("Mod 12", "name", latin_only=False),
+        )
 
     def test_archives_without_manifest_keep_the_zip_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
