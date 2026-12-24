@@ -8,6 +8,7 @@ from extract_zip_gui import (
     extract_zip_recovering_folders,
     filter_latin_text,
     parse_manifest,
+    scan_local_mod_directories,
     sortable_column_key,
 )
 
@@ -74,6 +75,18 @@ class ManifestRootExtractionTests(unittest.TestCase):
         self.assertEqual(manifest_name, "中文 My Mod")
         self.assertEqual(display_mod_name("한글/中文!", filter_latin=True), "한글/中文!")
         self.assertEqual(display_mod_name("中文/Korean!", filter_latin=True), "Korean")
+
+    def test_local_scan_marks_manifest_name_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mod = root / "Folder"
+            mod.mkdir()
+            (mod / "manifest.xml").write_text(
+                "<Mod><Name>Manifest Title</Name></Mod>", encoding="utf-8"
+            )
+            rows = scan_local_mod_directories(root)
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0]["has_manifest_name"])
 
     def test_archives_without_manifest_keep_the_zip_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

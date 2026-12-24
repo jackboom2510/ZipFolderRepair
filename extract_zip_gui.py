@@ -567,6 +567,7 @@ def scan_local_mod_directories(mods_root: Path) -> list[dict]:
             "mod_version": manifest.get("current_version"),
             "manifest_status": status,
             "has_manifest": bool(manifest.get("manifest_path")),
+            "has_manifest_name": bool(manifest_name),
             "folder_path": str(folder),
         })
     return results
@@ -953,6 +954,17 @@ class ZipExtractorApp:
         self._visible_columns_config = self.app_config.get("visible_columns", {})
         if not isinstance(self._visible_columns_config, dict):
             self._visible_columns_config = {}
+        try:
+            self._visible_columns_version = int(
+                self.app_config.get("visible_columns_version", 0) or 0
+            )
+        except (TypeError, ValueError):
+            self._visible_columns_version = 0
+        if self._visible_columns_version < 2:
+            for saved_columns in self._visible_columns_config.values():
+                if isinstance(saved_columns, list) and "stt" not in saved_columns:
+                    saved_columns.append("stt")
+            self._visible_columns_version = 2
         self.current_mods_root: Path | None = None
 
         saved_mods_root = self.app_config.get("mods_root", "")
@@ -1024,6 +1036,7 @@ class ZipExtractorApp:
                 table_key: [column for column, variable in variables.items() if variable.get()]
                 for table_key, variables in self._table_column_vars.items()
             },
+            "visible_columns_version": self._visible_columns_version,
         }
         try:
             save_app_config(config, self.config_path)
@@ -1636,17 +1649,21 @@ class ZipExtractorApp:
         for item in tree.get_children(""):
             tree.delete(item)
         visible_count = 0
-        for values, tag, searchable in self._table_rows.get(table_key, []):
+        for row_data in self._table_rows.get(table_key, []):
+            values, tag, searchable = row_data[:3]
+            has_manifest_name = bool(row_data[3]) if len(row_data) > 3 else False
             search_text = filter_latin_text(searchable) if use_latin else searchable
             if query_removed_entirely or (query and query not in search_text.casefold()):
                 continue
             display_values = values
-            manifest_name_is_displayed = (
-                table_key == "local"
-                and values[5] in {"OK", "OK — tên manifest được ưu tiên"}
-            )
-            if use_latin and manifest_name_is_displayed:
-                display_values = (display_mod_name(values[0], filter_latin=True),) + tuple(values[1:])
+            if use_latin and table_key == "dashboard":
+                display_values = (
+                    *values[:2], display_mod_name(values[2], filter_latin=True), *values[3:]
+                )
+            elif use_latin and table_key == "local" and has_manifest_name:
+                display_values = (
+                    values[0], display_mod_name(values[1], filter_latin=True), *values[2:]
+                )
             tree.insert("", END, values=display_values, tags=(tag,) if tag else ())
             visible_count += 1
         total = len(self._table_rows.get(table_key, []))
@@ -1654,6 +1671,13 @@ class ZipExtractorApp:
             f"{visible_count}/{total} mục" if query else f"{total} mục"
         )
         self._reapply_tree_sort(tree)
+        self._renumber_tree(tree)
+
+    def _renumber_tree(self, tree) -> None:
+        if "stt" not in tree["columns"]:
+            return
+        for index, item in enumerate(tree.get_children(""), start=1):
+            tree.set(item, "stt", str(index))
 
     def _make_tree_sortable(self, tree, columns) -> None:
         self._tree_heading_texts[tree] = {
@@ -1694,6 +1718,7 @@ class ZipExtractorApp:
         )
         for index, item in enumerate(known_items + unknown_items):
             tree.move(item, "", index)
+        self._renumber_tree(tree)
 
     def _reapply_tree_sort(self, tree) -> None:
         state = self._tree_sort_state.get(tree)
@@ -1702,7 +1727,7 @@ class ZipExtractorApp:
 
     def _build_dashboard(self, parent) -> None:
         columns = (
-            ("record_id", "Log ID", 95), ("name", "Mod", 220),
+            ("stt", "STT", 55), ("record_id", "Log ID", 95), ("name", "Mod", 220),
             ("author", "Author", 120), ("steam_item_id", "Workshop ID", 105),
             ("manifest_mod_id", "Manifest ID", 120),
             ("last_downloaded_at", "Last downloaded", 175),
@@ -1729,9 +1754,13 @@ class ZipExtractorApp:
         )
         for key, title, width in columns:
             self.dashboard_tree.heading(key, text=title)
-            self.dashboard_tree.column(key, width=width, minwidth=75, stretch=False)
+            self.dashboard_tree.column(
+                key, width=width, minwidth=45 if key == "stt" else 75, stretch=False
+            )
         self._register_table(self.dashboard_tree, "dashboard", columns)
-        self._make_tree_sortable(self.dashboard_tree, tuple(item[0] for item in columns))
+        self._make_tree_sortable(
+            self.dashboard_tree, tuple(item[0] for item in columns if item[0] != "stt")
+        )
         tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.dashboard_tree.yview)
         tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.dashboard_tree.xview)
         self.dashboard_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
@@ -1740,10 +1769,18 @@ class ZipExtractorApp:
         tree_x.grid(row=1, column=0, sticky="ew")
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
-        self.dashboard_tree.tag_configure("unknown", foreground="#9a6700")
-        self.dashboard_tree.tag_configure("updated", foreground="#b42318")
-        self.dashboard_tree.tag_configure("current", foreground="#16794b")
-        self.dashboard_tree.tag_configure("downgraded", foreground="#9a6700")
+        self.dashboard_tree.tag_configure(
+            "unknown", foreground="#80621D", background="#F6F2E8"
+        )
+        self.dashboard_tree.tag_configure(
+            "updated", foreground="#A3342C", background="#FBE8E6"
+        )
+        self.dashboard_tree.tag_configure(
+            "current", foreground="#17633F", background="#EAF5EE"
+        )
+        self.dashboard_tree.tag_configure(
+            "downgraded", foreground="#8A5B13", background="#FFF3DE"
+        )
         self.dashboard_status_var = tk.StringVar(value=f"Log: {self.log_path}")
         ttk.Label(parent, textvariable=self.dashboard_status_var, wraplength=940).pack(
             anchor="w", pady=(6, 0)
@@ -1751,7 +1788,7 @@ class ZipExtractorApp:
 
     def _build_history_ui(self, parent) -> None:
         columns = (
-            ("last_downloaded_at", "Thời gian", 175), ("name", "Mod", 210),
+            ("stt", "STT", 55), ("last_downloaded_at", "Thời gian", 175), ("name", "Mod", 210),
             ("author", "Author", 120), ("steam_item_id", "Workshop ID", 105),
             ("manifest_mod_id", "Manifest ID", 120), ("current_version", "Current", 95),
             ("old_version", "Old", 85), ("version_status", "Status", 120),
@@ -1767,9 +1804,13 @@ class ZipExtractorApp:
         )
         for key, title, width in columns:
             self.history_tree.heading(key, text=title)
-            self.history_tree.column(key, width=width, minwidth=80, stretch=False)
+            self.history_tree.column(
+                key, width=width, minwidth=45 if key == "stt" else 80, stretch=False
+            )
         self._register_table(self.history_tree, "history", columns)
-        self._make_tree_sortable(self.history_tree, tuple(item[0] for item in columns))
+        self._make_tree_sortable(
+            self.history_tree, tuple(item[0] for item in columns if item[0] != "stt")
+        )
         tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.history_tree.yview)
         tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.history_tree.xview)
         self.history_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
@@ -1778,10 +1819,18 @@ class ZipExtractorApp:
         tree_x.grid(row=1, column=0, sticky="ew")
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
-        self.history_tree.tag_configure("unknown", foreground="#9a6700")
-        self.history_tree.tag_configure("updated", foreground="#b42318")
-        self.history_tree.tag_configure("current", foreground="#16794b")
-        self.history_tree.tag_configure("downgraded", foreground="#9a6700")
+        self.history_tree.tag_configure(
+            "unknown", foreground="#80621D", background="#F6F2E8"
+        )
+        self.history_tree.tag_configure(
+            "updated", foreground="#A3342C", background="#FBE8E6"
+        )
+        self.history_tree.tag_configure(
+            "current", foreground="#17633F", background="#EAF5EE"
+        )
+        self.history_tree.tag_configure(
+            "downgraded", foreground="#8A5B13", background="#FFF3DE"
+        )
         self.history_status_var = tk.StringVar(value=f"Log: {self.log_path}")
         ttk.Label(parent, textvariable=self.history_status_var, wraplength=940).pack(
             anchor="w", pady=(6, 0)
@@ -1821,7 +1870,7 @@ class ZipExtractorApp:
         )
         self._table_rows["dashboard"] = [
             ((
-                record.get("record_id") or "Unknown", record.get("name") or "Unknown",
+                "", record.get("record_id") or "Unknown", record.get("name") or "Unknown",
                 record.get("author") or "Unknown", record.get("steam_item_id") or "Unknown",
                 record.get("manifest_mod_id") or "Unknown",
                 format_local_datetime(record.get("last_downloaded_at")),
@@ -1835,7 +1884,7 @@ class ZipExtractorApp:
         for record in reversed(records):
             status = record.get("version_status") or "Unknown"
             values = (
-                format_local_datetime(record.get("last_downloaded_at")),
+                "", format_local_datetime(record.get("last_downloaded_at")),
                 record.get("name") or "Unknown", record.get("author") or "Unknown",
                 record.get("steam_item_id") or "Unknown", record.get("manifest_mod_id") or "Unknown",
                 record.get("current_version") or "Unknown", record.get("old_version") or "Unknown",
@@ -1875,10 +1924,10 @@ class ZipExtractorApp:
         ).pack(side=LEFT, padx=(8, 0))
 
         columns = (
-            ("mod_name", "Tên mod (manifest)", 260), ("folder_name", "Tên thư mục", 220),
+            ("stt", "STT", 55), ("mod_name", "Tên mod (manifest)", 260),
+            ("folder_name", "Tên thư mục", 220),
             ("manifest_id", "Manifest ID", 150), ("author", "Author", 180),
-            ("mod_version", "ModVersion", 120), ("manifest_status", "Manifest", 190),
-            ("folder_path", "Đường dẫn", 250),
+            ("mod_version", "ModVersion", 120), ("folder_path", "Đường dẫn", 250),
         )
         self._make_table_toolbar(parent, "local", "tìm trong Mods cục bộ")
         table_frame = ttk.Frame(parent)
@@ -1888,9 +1937,13 @@ class ZipExtractorApp:
         )
         for key, title, width in columns:
             self.local_mod_tree.heading(key, text=title)
-            self.local_mod_tree.column(key, width=width, minwidth=80, stretch=False)
+            self.local_mod_tree.column(
+                key, width=width, minwidth=45 if key == "stt" else 80, stretch=False
+            )
         self._register_table(self.local_mod_tree, "local", columns)
-        self._make_tree_sortable(self.local_mod_tree, tuple(item[0] for item in columns))
+        self._make_tree_sortable(
+            self.local_mod_tree, tuple(item[0] for item in columns if item[0] != "stt")
+        )
         tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.local_mod_tree.yview)
         tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.local_mod_tree.xview)
         self.local_mod_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
@@ -1899,9 +1952,15 @@ class ZipExtractorApp:
         tree_x.grid(row=1, column=0, sticky="ew")
         table_frame.rowconfigure(0, weight=1)
         table_frame.columnconfigure(0, weight=1)
-        self.local_mod_tree.tag_configure("missing", foreground="#9a6700")
-        self.local_mod_tree.tag_configure("error", foreground="#b42318")
-        self.local_mod_tree.tag_configure("name-conflict", foreground="#7a4e00")
+        self.local_mod_tree.tag_configure(
+            "missing", foreground="#80621D", background="#F6F2E8"
+        )
+        self.local_mod_tree.tag_configure(
+            "error", foreground="#A3342C", background="#FBE8E6"
+        )
+        self.local_mod_tree.tag_configure(
+            "name-conflict", foreground="#805B22", background="#FFF4E3"
+        )
         ttk.Label(parent, textvariable=self.local_mod_status_var, wraplength=940).pack(
             anchor="w", pady=(6, 0)
         )
@@ -1955,11 +2014,14 @@ class ZipExtractorApp:
             else:
                 tag = ""
             values = (
-                row["mod_name"], row["folder_name"], row.get("manifest_id") or "Unknown",
+                "", row["mod_name"], row["folder_name"], row.get("manifest_id") or "Unknown",
                 row.get("author") or "Unknown", row.get("mod_version") or "Unknown",
-                status, row.get("folder_path") or "",
+                row.get("folder_path") or "",
             )
-            table_rows.append((values, tag, " ".join(str(value or "") for value in row.values())))
+            table_rows.append((
+                values, tag, " ".join(str(value or "") for value in row.values()),
+                row.get("has_manifest_name", False),
+            ))
         self._table_rows["local"] = table_rows
         self._apply_table_filter("local")
         manifest_count = sum(1 for row in rows if row["has_manifest"])
