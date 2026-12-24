@@ -1,0 +1,70 @@
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from extract_zip_gui import extract_zip_recovering_folders, parse_manifest
+
+
+class ManifestRootExtractionTests(unittest.TestCase):
+    def make_zip(self, path: Path, members: dict[str, bytes | str]) -> None:
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, value in members.items():
+                archive.writestr(name, value)
+
+    def test_manifest_parent_becomes_extraction_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "wrapped-mod.zip"
+            destination = root / "Mods" / "Example"
+            self.make_zip(archive, {
+                "outer/readme.txt": "wrapper metadata",
+                "outer/package/manifest.xml": "<Mod><Name>Example</Name><ModVersion>1.0</ModVersion></Mod>",
+                "outer/package/config.xml": "same-level file",
+                "outer/package/Assets/icon.png": b"image-data",
+                "outer/other-mod/not-this-one.txt": "outside selected manifest root",
+            })
+
+            files_written, byte_count = extract_zip_recovering_folders(archive, destination)
+
+            self.assertEqual(files_written, 3)
+            self.assertEqual(byte_count, len("same-level file".encode()) + len(b"image-data") + len(
+                "<Mod><Name>Example</Name><ModVersion>1.0</ModVersion></Mod>".encode()
+            ))
+            self.assertEqual((destination / "config.xml").read_text(), "same-level file")
+            self.assertEqual((destination / "Assets" / "icon.png").read_bytes(), b"image-data")
+            self.assertFalse((destination / "outer").exists())
+            self.assertFalse((destination / "readme.txt").exists())
+            self.assertFalse((destination / "other-mod").exists())
+            self.assertEqual(parse_manifest(destination)["name"], "Example")
+
+    def test_case_insensitive_manifest_filename_is_supported(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "uppercase-manifest.zip"
+            destination = root / "Mod"
+            self.make_zip(archive, {
+                "bundle/MANIFEST.XML": "<Mod><Name>Case Test</Name></Mod>",
+                "bundle/asset.dat": b"asset",
+            })
+
+            extract_zip_recovering_folders(archive, destination)
+
+            self.assertTrue((destination / "MANIFEST.XML").is_file())
+            self.assertEqual(parse_manifest(destination)["name"], "Case Test")
+
+    def test_archives_without_manifest_keep_the_zip_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "no-manifest.zip"
+            destination = root / "Mod"
+            self.make_zip(archive, {"Folder/item.dat": b"item", "readme.txt": "readme"})
+
+            extract_zip_recovering_folders(archive, destination)
+
+            self.assertTrue((destination / "Folder" / "item.dat").is_file())
+            self.assertEqual((destination / "readme.txt").read_text(), "readme")
+
+
+if __name__ == "__main__":
+    unittest.main()

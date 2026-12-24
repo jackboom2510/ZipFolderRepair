@@ -374,7 +374,33 @@ def extract_zip_recovering_folders(
     root = destination.resolve()
 
     with zipfile.ZipFile(archive_path, "r") as archive:
-        members, directories = _inspect_archive(archive)
+        members, _directories = _inspect_archive(archive)
+
+        # Workshop archives often add one or more wrapper folders around the
+        # actual mod. Use the directory containing the chosen manifest as the
+        # extraction root, keeping its siblings and descendants together while
+        # dropping only the wrappers above it.
+        manifest_members = [
+            member for member in members
+            if not member.is_directory and member.parts[-1].casefold() == "manifest.xml"
+        ]
+        manifest_members.sort(key=lambda member: (len(member.parts), tuple(p.casefold() for p in member.parts)))
+        root_parts = manifest_members[0].parts[:-1] if manifest_members else ()
+        selected_members = [
+            member for member in members
+            if member.parts[:len(root_parts)] == root_parts
+            and len(member.parts) > len(root_parts)
+        ]
+        relative_members = [
+            (member, member.parts[len(root_parts):]) for member in selected_members
+        ]
+        directories: set[tuple[str, ...]] = set()
+        for member, relative_parts in relative_members:
+            if member.is_directory:
+                directories.add(relative_parts)
+            else:
+                for part_index in range(1, len(relative_parts)):
+                    directories.add(relative_parts[:part_index])
 
         # Verify CRCs before writing anything to the destination.
         bad_member = archive.testzip()
@@ -398,19 +424,20 @@ def extract_zip_recovering_folders(
             make_directory(directory)
 
         files = [
-            member for member in members
-            if not member.is_directory and member.parts not in directories
+            (member, relative_parts)
+            for member, relative_parts in relative_members
+            if not member.is_directory and relative_parts not in directories
         ]
-        total_bytes = sum(member.info.file_size for member in files)
+        total_bytes = sum(member.info.file_size for member, _parts in files)
         written = 0
         bytes_written = 0
 
-        for member in files:
-            output_path = destination.joinpath(*member.parts)
-            make_directory(member.parts[:-1])
+        for member, relative_parts in files:
+            output_path = destination.joinpath(*relative_parts)
+            make_directory(relative_parts[:-1])
             resolved = output_path.resolve()
             if os.path.commonpath((str(root), str(resolved))) != str(root):
-                raise ValueError(f"Đường dẫn thoát khỏi thư mục đích: {'/'.join(member.parts)}")
+                raise ValueError(f"Đường dẫn thoát khỏi thư mục đích: {'/'.join(relative_parts)}")
             if output_path.is_symlink():
                 raise ValueError(f"File đích là symlink, đã từ chối ghi: {output_path}")
 
@@ -425,10 +452,13 @@ def extract_zip_recovering_folders(
 
 
 def find_manifest(mod_folder: Path) -> Path | None:
-    direct = mod_folder / "manifest.xml"
-    if direct.is_file():
-        return direct
-    matches = sorted(mod_folder.rglob("manifest.xml"))
+    try:
+        matches = sorted(
+            (path for path in mod_folder.rglob("*") if path.is_file() and path.name.casefold() == "manifest.xml"),
+            key=lambda path: path.relative_to(mod_folder).as_posix().casefold(),
+        )
+    except OSError:
+        return None
     return matches[0] if matches else None
 
 
@@ -580,6 +610,11 @@ def make_mod_log_record(
     downloaded_at = datetime.now().astimezone().isoformat(timespec="seconds")
     workshop_id = job.archive.stem if re.fullmatch(r"\d+", job.archive.stem) else None
     current_version = manifest.get("current_version")
+    manifest_path = manifest.get("manifest_path")
+    manifest_file = (
+        str(manifest_path).replace("\\", "/").rsplit("/", 1)[-1]
+        if manifest_path else None
+    )
     return {
         "record_id": uuid.uuid4().hex,
         "name": manifest.get("name") or job.mod_title or job.archive.stem,
@@ -600,9 +635,11 @@ def make_mod_log_record(
         "steam_updated_at_utc": job.steam_metadata.get("updated_at_utc"),
         "steam_updated_timestamp": job.steam_metadata.get("time_updated"),
         "steam_lookup_error": job.steam_metadata.get("lookup_error"),
-        "archive_path": str(job.archive),
-        "mod_folder": str(job.destination),
-        "manifest_path": manifest.get("manifest_path"),
+        # Keep display/log details useful without recording the user's account
+        # name through absolute profile paths.
+        "archive_path": job.archive.name,
+        "mod_folder": job.destination.name,
+        "manifest_path": manifest_file,
         "manifest_error": manifest.get("manifest_error"),
     }
 
@@ -879,7 +916,7 @@ class ZipExtractorApp:
             if self.current_mods_root is not None:
                 break
             mod_folder = record.get("mod_folder")
-            if mod_folder:
+            if mod_folder and Path(mod_folder).is_absolute():
                 candidate_root = Path(mod_folder).parent
                 if candidate_root.is_dir():
                     self.current_mods_root = candidate_root
@@ -2155,20 +2192,10 @@ def resource_path(relative_path: str) -> Path:
 
 
 def main() -> None:
-    if tk is None:
-        raise SystemExit(
-            "Không tìm thấy Tkinter. Hãy dùng bản Python có cài Tkinter "
-            "(Python chính thức trên Windows thường đã có sẵn)."
-        )
-    root = tk.Tk()
-    try:
-        root.iconbitmap(default=str(resource_path("assets/zip_folder_repair.ico")))
-    except tk.TclError:
-        # The executable icon is still embedded even if the window manager
-        # doesn't support setting an ICO as the Tk window icon.
-        pass
-    ZipExtractorApp(root)
-    root.mainloop()
+    """Start the responsive local web application."""
+    from web_server import run_server
+
+    run_server()
 
 
 if __name__ == "__main__":
