@@ -27,10 +27,10 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 try:
     import tkinter as tk
-    from tkinter import BOTH, END, LEFT, X, filedialog, messagebox, ttk
+    from tkinter import BOTH, END, LEFT, RIGHT, X, filedialog, messagebox, ttk
 except ImportError:  # Tkinter is optional on some Linux Python distributions.
     tk = None
-    BOTH = LEFT = X = None
+    BOTH = LEFT = RIGHT = X = None
     filedialog = messagebox = ttk = None
 
 
