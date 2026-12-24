@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f7f7f5">
+  <title>ZipFolderRepair</title>
+  <link rel="stylesheet" href="/web/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#extract" aria-label="ZipFolderRepair trang chủ">
+        <span class="brand-mark">Z</span><span><b>ZIPFOLDER</b><small>REPAIR STUDIO</small></span>
+      </a>
+      <div class="nav-label">WORKSPACE</div>
+      <nav class="nav-list" aria-label="Điều hướng chính">
+        <button class="nav-item active" data-page="extract"><span class="nav-icon">⇧</span> Giải nén ZIP</button>
+        <button class="nav-item" data-page="overview"><span class="nav-icon">◷</span> Tổng quan</button>
+        <button class="nav-item" data-page="local"><span class="nav-icon">▤</span> Mods cục bộ</button>
+        <button class="nav-item" data-page="history"><span class="nav-icon">☷</span> Lịch sử hoạt động</button>
+      </nav>
+      <div class="sidebar-bottom"><span class="online-dot"></span> Đang chạy trên máy này</div>
+      <button id="exit-app" class="exit-button" title="Dừng ứng dụng cục bộ">Dừng ứng dụng</button>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div><div class="eyebrow">ZIPFOLDERREPAIR / LOCAL</div><h1 id="page-title">Giải nén ZIP</h1><p id="page-subtitle">Sắp xếp nội dung mod an toàn vào thư mục Mods.</p></div>
+        <button id="refresh-all" class="icon-button" title="Làm mới dữ liệu" aria-label="Làm mới dữ liệu">↻</button>
+      </header>
+
+      <section class="page active" id="page-extract">
+        <div class="intro-grid">
+          <article class="card extract-card">
+            <div class="section-heading"><div><span class="step">01</span><h2>Chọn gói ZIP</h2></div><span class="subtle">Mỗi đường dẫn một dòng</span></div>
+            <label class="field-label" for="archive-paths">Đường dẫn đầy đủ đến file ZIP</label>
+            <textarea id="archive-paths" class="text-input paths-input" rows="4" placeholder="Ví dụ Windows: C:\\Users\\Bạn\\Downloads\\123456789.zip&#10;Ví dụ macOS/Linux: /home/you/Downloads/my-mod.zip"></textarea>
+            <p class="field-hint">Ứng dụng web cục bộ đọc trực tiếp file trên máy này. Dán đường dẫn đầy đủ để có thể đổi tên ZIP gốc an toàn.</p>
+            <div class="field-row">
+              <div class="field grow"><label class="field-label" for="output-root">Thư mục Mods đích</label><input id="output-root" class="text-input" placeholder="D:\\Games\\Mods"></div>
+              <button id="use-local-root" class="button button-secondary align-bottom">Dùng thư mục đã quét</button>
+            </div>
+          </article>
+          <aside class="card tip-card">
+            <div class="tip-icon">✦</div><h3>Nhận diện root mod</h3>
+            <p>Ứng dụng tìm <code>manifest.xml</code> trong ZIP. Thư mục chứa manifest là root: nội dung cùng cấp và các thư mục con được gom thành mod, bỏ qua lớp thư mục bọc bên ngoài.</p>
+            <div class="tip-note">Đường dẫn ZIP không bị sửa nếu giải nén thất bại.</div>
+          </aside>
+        </div>
+
+        <article class="card naming-card">
+          <div class="section-heading"><div><span class="step">02</span><h2>Quy tắc đặt tên</h2></div><span class="subtle">Mặc định: tự động</span></div>
+          <div class="mode-grid" role="group" aria-label="Chế độ đặt tên">
+            <button class="mode selected" data-mode="smart"><b>Tự động</b><span>Steam ID → manifest → tên ZIP</span></button>
+            <button class="mode" data-mode="steam"><b>Steam Workshop</b><span>Tra ID, giữ ID trong tên</span></button>
+            <button class="mode" data-mode="manifest"><b>Manifest</b><span>Dùng Name trong manifest.xml</span></button>
+            <button class="mode" data-mode="archive"><b>Tên file ZIP</b><span>Dùng tên file gốc</span></button>
+          </div>
+          <div class="naming-footer">
+            <label class="switch-label"><input type="checkbox" id="rename-zip"><span class="switch"></span><span>Đổi tên ZIP gốc sau khi giải nén thành công</span></label>
+            <span id="rename-hint" class="subtle">Không ghi đè file ZIP đã tồn tại.</span>
+          </div>
+        </article>
+
+        <div class="action-row">
+          <div class="status-line"><span id="status-dot" class="status-dot"></span><span id="status-text">Sẵn sàng — thêm đường dẫn ZIP để bắt đầu.</span></div>
+          <button id="prepare-button" class="button button-primary"><span>Chuẩn bị giải nén</span><span>→</span></button>
+        </div>
+        <div id="progress-wrap" class="progress-wrap hidden"><div id="progress-bar"></div></div>
+        <div id="result-panel" class="result-panel hidden"></div>
+      </section>
+
+      <section class="page" id="page-overview">
+        <div class="summary-strip" id="overview-summary"></div>
+        <article class="card data-card">
+          <div class="table-toolbar">
+            <div><h2>Mod đã xử lý</h2><p>Hiển thị lần tải gần nhất của mỗi mod.</p></div>
+            <div class="toolbar-controls"><input class="search-box" id="overview-search" placeholder="Tìm mod, ID, version…" aria-label="Tìm trong tổng quan"><label class="latin-filter"><input type="checkbox" id="overview-latin"> Bỏ chữ Trung</label><details class="column-picker"><summary>Hiện cột <span>▾</span></summary><div class="column-options" id="overview-columns"></div></details></div>
+          </div>
+          <div class="table-wrap"><table id="overview-table" class="data-table"></table></div>
+          <div class="table-foot" id="overview-count"></div>
+        </article>
+      </section>
+
+      <section class="page" id="page-local">
+        <article class="card local-path-card">
+          <div class="field-row"><div class="field grow"><label class="field-label" for="local-root">Thư mục Mods cần quét</label><input id="local-root" class="text-input" placeholder="D:\\Games\\Mods"></div><button id="scan-local" class="button button-primary align-bottom">Quét thư mục</button></div>
+        </article>
+        <article class="card data-card">
+          <div class="table-toolbar">
+            <div><h2>Mods cục bộ</h2><p>Tên manifest và tên folder được giữ riêng để đối chiếu.</p></div>
+            <div class="toolbar-controls"><input class="search-box" id="local-search" placeholder="Tìm tên, ID, tác giả…" aria-label="Tìm trong Mods cục bộ"><label class="latin-filter"><input type="checkbox" id="local-latin"> Bỏ chữ Trung</label><details class="column-picker"><summary>Hiện cột <span>▾</span></summary><div class="column-options" id="local-columns"></div></details></div>
+          </div>
+          <div class="table-wrap"><table id="local-table" class="data-table"></table></div>
+          <div class="table-foot" id="local-count"></div>
+        </article>
+      </section>
+
+      <section class="page" id="page-history">
+        <article class="card data-card history-card">
+          <div class="table-toolbar">
+            <div><h2>Lịch sử hoạt động</h2><p>Tìm kiếm trên toàn bộ bản ghi log đã lưu.</p></div>
+            <div class="toolbar-controls"><input class="search-box wide-search" id="history-search" placeholder="Tìm tên mod, đường dẫn, lỗi, phiên bản…" aria-label="Tìm trong lịch sử"><label class="latin-filter"><input type="checkbox" id="history-latin"> Bỏ chữ Trung</label><details class="column-picker"><summary>Hiện cột <span>▾</span></summary><div class="column-options" id="history-columns"></div></details></div>
+          </div>
+          <div class="table-wrap"><table id="history-table" class="data-table"></table></div>
+          <div class="table-foot" id="history-count"></div>
+        </article>
+      </section>
+      <footer class="app-footer"><span>ZIPFOLDERREPAIR</span><span id="footer-log-path"></span></footer>
+    </main>
+  </div>
+
+  <dialog id="conflict-dialog" class="dialog">
+    <form method="dialog" id="conflict-form">
+      <div class="dialog-head"><div><span class="step">03</span><h2>Folder đích đã tồn tại</h2></div><button class="close-dialog" value="cancel" aria-label="Đóng">×</button></div>
+      <p class="dialog-help">Chọn cách xử lý cho từng folder. Thay thế sẽ xóa folder cũ trước khi ghi mod mới.</p>
+      <div id="conflict-list" class="conflict-list"></div>
+      <div class="dialog-actions"><button id="cancel-batch" type="button" class="button button-secondary">Hủy toàn bộ</button><button id="continue-batch" type="submit" class="button button-primary">Tiếp tục giải nén</button></div>
+    </form>
+  </dialog>
+  <script src="/web/app.js" defer></script>
+</body>
+</html>
