@@ -62,7 +62,10 @@ class ManifestRootExtractionTests(unittest.TestCase):
 
     def test_han_filter_preserves_latin_and_sorting_text(self) -> None:
         self.assertEqual(filter_latin_text("中文 Mod Café 42"), "Mod Café 42")
-        self.assertEqual(filter_latin_text("한글/Korean! [Test]"), "Korean Test")
+        self.assertEqual(filter_latin_text("한글/Korean! [Test]"), "Korean [Test]")
+        self.assertEqual(filter_latin_text("中文 Mod (Latin 内容)"), "Mod (Latin)")
+        self.assertEqual(filter_latin_text("Mod (中文) [한글]"), "Mod")
+        self.assertEqual(filter_latin_text("Mod [A/B]"), "Mod [A B]")
         self.assertEqual(
             sortable_column_key("中文Mod 12", "name", latin_only=True),
             sortable_column_key("Mod 12", "name", latin_only=False),
@@ -87,6 +90,24 @@ class ManifestRootExtractionTests(unittest.TestCase):
             rows = scan_local_mod_directories(root)
             self.assertEqual(len(rows), 1)
             self.assertTrue(rows[0]["has_manifest_name"])
+
+    def test_local_scan_warns_on_duplicate_mods_with_different_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for folder, version in (("Mod Old", "1.0"), ("Mod New", "2.0")):
+                mod = root / folder
+                mod.mkdir()
+                (mod / "manifest.xml").write_text(
+                    f"<Mod><ID>7654</ID><Name>Shared Mod</Name><ModVersion>{version}</ModVersion></Mod>",
+                    encoding="utf-8",
+                )
+
+            rows = scan_local_mod_directories(root)
+
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(row["duplicate_warning"] for row in rows))
+            self.assertEqual(rows[0]["duplicate_versions"], ["1.0", "2.0"])
+            self.assertEqual(rows[0]["duplicate_warning"], rows[1]["duplicate_warning"])
 
     def test_archives_without_manifest_keep_the_zip_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
