@@ -569,12 +569,45 @@ def scan_local_mod_directories(mods_root: Path) -> list[dict]:
             "has_manifest": bool(manifest.get("manifest_path")),
             "has_manifest_name": bool(manifest_name),
             "folder_path": str(folder),
+            "duplicate_warning": None,
+            "duplicate_versions": [],
         })
+
+    duplicate_groups: dict[tuple[str, str], list[dict]] = {}
+    for row in results:
+        manifest_id = (row.get("manifest_id") or "").strip().casefold()
+        manifest_name = (row.get("mod_name") or "").strip().casefold()
+        if manifest_id:
+            identity = ("id", manifest_id)
+        elif row.get("has_manifest_name") and manifest_name:
+            identity = ("name", manifest_name)
+        else:
+            continue
+        duplicate_groups.setdefault(identity, []).append(row)
+
+    for group in duplicate_groups.values():
+        versions = sorted({
+            (row.get("mod_version") or "Unknown").strip()
+            for row in group
+        }, key=str.casefold)
+        if len(group) < 2 or len({version.casefold() for version in versions}) < 2:
+            continue
+        mod_name = group[0].get("mod_name") or group[0].get("folder_name")
+        folders = ", ".join(
+            f"{row['folder_name']} ({row.get('mod_version') or 'Unknown'})"
+            for row in group
+        )
+        warning = (
+            f"Mod trùng lặp: {mod_name} — nhiều version ({', '.join(versions)}): {folders}"
+        )
+        for row in group:
+            row["duplicate_warning"] = warning
+            row["duplicate_versions"] = versions
     return results
 
 
 def filter_latin_text(value: str) -> str:
-    """Remove Han, Hangul, punctuation, and symbols while preserving letters/numbers."""
+    """Remove Han, Hangul, punctuation, and symbols except useful () and [] groups."""
     han_ranges = (
         (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF),
         (0x20000, 0x2FA1F), (0x30000, 0x323AF),
@@ -583,20 +616,67 @@ def filter_latin_text(value: str) -> str:
         (0x1100, 0x11FF), (0x3130, 0x318F), (0xA960, 0xA97F),
         (0xAC00, 0xD7AF), (0xD7B0, 0xD7FF),
     )
-    cleaned: list[str] = []
-    for character in str(value or ""):
-        codepoint = ord(character)
-        if any(start <= codepoint <= end for start, end in han_ranges + hangul_ranges):
-            continue
-        if character.isspace():
-            cleaned.append(" ")
-        elif unicodedata.category(character)[0] in {"P", "S"}:
-            # Keep word boundaries when removing slashes, dashes, symbols, etc.
-            cleaned.append(" ")
-        elif unicodedata.category(character)[0] != "C":
-            cleaned.append(character)
-    return re.sub(r"\s+", " ", "".join(cleaned)).strip()
+    opening_to_closing = {"(": ")", "[": "]"}
+    closing_to_opening = {closing: opening for opening, closing in opening_to_closing.items()}
 
+    # Keep bracketed groups as structured nodes until filtering tells us whether
+    # any searchable/displayable content survives inside each pair.
+    root: list[object] = []
+    stack: list[tuple[str, list[object]]] = [("", root)]
+    for character in str(value or ""):
+        if character in opening_to_closing:
+            stack.append((character, []))
+        elif character in closing_to_opening:
+            if len(stack) > 1 and stack[-1][0] == closing_to_opening[character]:
+                opening, body = stack.pop()
+                stack[-1][1].append((opening, character, body))
+            else:
+                stack[-1][1].append(character)
+        else:
+            stack[-1][1].append(character)
+
+    # An unmatched opening bracket is treated like punctuation; keep its body.
+    while len(stack) > 1:
+        _, body = stack.pop()
+        stack[-1][1].extend(body)
+
+    def filter_plain(text: str) -> str:
+        cleaned: list[str] = []
+        for character in text:
+            codepoint = ord(character)
+            if any(start <= codepoint <= end for start, end in han_ranges + hangul_ranges):
+                continue
+            if character.isspace():
+                cleaned.append(" ")
+            elif unicodedata.category(character)[0] in {"P", "S"}:
+                # Keep word boundaries when removing punctuation and symbols.
+                cleaned.append(" ")
+            elif unicodedata.category(character)[0] != "C":
+                cleaned.append(character)
+        return re.sub(r"\s+", " ", "".join(cleaned)).strip()
+
+    def render(nodes: list[object]) -> str:
+        output: list[str] = []
+        plain: list[str] = []
+
+        def flush_plain() -> None:
+            if plain:
+                output.append(filter_plain("".join(plain)))
+                plain.clear()
+
+        for node in nodes:
+            if isinstance(node, tuple):
+                flush_plain()
+                opening, closing, body_nodes = node
+                body = render(body_nodes)
+                if body.strip():
+                    output.append(opening + body + closing)
+            else:
+                plain.append(str(node))
+        flush_plain()
+        return re.sub(r"\s+", " ", " ".join(part for part in output if part)).strip()
+
+    return render(root)
 
 def display_mod_name(name: str, filter_latin: bool = False) -> str:
     """Filter the display name only; preserve the source if no Latin text remains."""
@@ -975,6 +1055,7 @@ class ZipExtractorApp:
             saved_local_root = saved_mods_root
         self.mods_root_var = tk.StringVar(value=saved_local_root)
         self.local_mod_status_var = tk.StringVar(value="Chọn thư mục Mods rồi nhấn Quét.")
+        self.local_duplicate_warning_var = tk.StringVar(value="")
         if saved_local_root and Path(saved_local_root).is_dir():
             self.current_mods_root = Path(saved_local_root).expanduser()
         for record in reversed(read_mod_log(self.log_path)):
@@ -1961,9 +2042,18 @@ class ZipExtractorApp:
         self.local_mod_tree.tag_configure(
             "name-conflict", foreground="#805B22", background="#FFF4E3"
         )
+        self.local_mod_tree.tag_configure(
+            "duplicate", foreground="#8A3D62", background="#F8EAF1"
+        )
         ttk.Label(parent, textvariable=self.local_mod_status_var, wraplength=940).pack(
             anchor="w", pady=(6, 0)
         )
+        self.local_duplicate_warning_label = tk.Label(
+            parent, textvariable=self.local_duplicate_warning_var, anchor="w",
+            justify=LEFT, wraplength=940, bg=self.colors["app"],
+            fg="#8A3D62", font=("Segoe UI", 9, "bold"),
+        )
+        self.local_duplicate_warning_label.pack(anchor="w", fill=X, pady=(4, 0))
 
     def _set_current_mods_root(self, root: Path, scan: bool = False) -> None:
         self.current_mods_root = Path(root).expanduser()
@@ -2005,7 +2095,9 @@ class ZipExtractorApp:
         table_rows = []
         for row in rows:
             status = row["manifest_status"]
-            if status.startswith("Không có"):
+            if row.get("duplicate_warning"):
+                tag = "duplicate"
+            elif status.startswith("Không có"):
                 tag = "missing"
             elif status.startswith("Lỗi"):
                 tag = "error"
@@ -2025,9 +2117,19 @@ class ZipExtractorApp:
         self._table_rows["local"] = table_rows
         self._apply_table_filter("local")
         manifest_count = sum(1 for row in rows if row["has_manifest"])
+        duplicate_warnings = list(dict.fromkeys(
+            row["duplicate_warning"] for row in rows if row.get("duplicate_warning")
+        ))
         self.local_mod_status_var.set(
             f"Đã quét {len(rows)} folder trong {root} • {manifest_count} có manifest.xml"
         )
+        if duplicate_warnings:
+            self.local_duplicate_warning_var.set(
+                "⚠ Phát hiện mod trùng lặp có nhiều version:\n"
+                + "\n".join(duplicate_warnings)
+            )
+        else:
+            self.local_duplicate_warning_var.set("")
 
     def _schedule_dashboard_refresh(self) -> None:
         self._refresh_dashboard()
