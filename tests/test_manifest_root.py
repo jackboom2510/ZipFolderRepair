@@ -6,8 +6,8 @@ from pathlib import Path
 from extract_zip_gui import (
     display_mod_name,
     extract_zip_recovering_folders,
+    filter_latin_text,
     parse_manifest,
-    remove_han_characters,
     sortable_column_key,
 )
 
@@ -60,7 +60,8 @@ class ManifestRootExtractionTests(unittest.TestCase):
             self.assertEqual(parse_manifest(destination)["name"], "Case Test")
 
     def test_han_filter_preserves_latin_and_sorting_text(self) -> None:
-        self.assertEqual(remove_han_characters("中文 Mod Café 42"), "Mod Café 42")
+        self.assertEqual(filter_latin_text("中文 Mod Café 42"), "Mod Café 42")
+        self.assertEqual(filter_latin_text("한글/Korean! [Test]"), "Korean Test")
         self.assertEqual(
             sortable_column_key("中文Mod 12", "name", latin_only=True),
             sortable_column_key("Mod 12", "name", latin_only=False),
@@ -68,10 +69,11 @@ class ManifestRootExtractionTests(unittest.TestCase):
 
     def test_local_display_name_strips_han_without_changing_source_value(self) -> None:
         manifest_name = "中文 My Mod"
-        shown_name = display_mod_name(manifest_name, remove_han=True)
+        shown_name = display_mod_name(manifest_name, filter_latin=True)
         self.assertEqual(shown_name, "My Mod")
         self.assertEqual(manifest_name, "中文 My Mod")
-        self.assertEqual(display_mod_name("中文", remove_han=True), "中文")
+        self.assertEqual(display_mod_name("한글/中文!", filter_latin=True), "한글/中文!")
+        self.assertEqual(display_mod_name("中文/Korean!", filter_latin=True), "Korean")
 
     def test_archives_without_manifest_keep_the_zip_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

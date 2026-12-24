@@ -17,6 +17,7 @@ import stat
 import sys
 import threading
 import traceback
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
@@ -571,24 +572,37 @@ def scan_local_mod_directories(mods_root: Path) -> list[dict]:
     return results
 
 
-def remove_han_characters(value: str) -> str:
-    """Remove CJK Han ideographs while retaining Latin text and other symbols."""
-    ranges = (
+def filter_latin_text(value: str) -> str:
+    """Remove Han, Hangul, punctuation, and symbols while preserving letters/numbers."""
+    han_ranges = (
         (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF),
-        (0x20000, 0x2FA1F),
+        (0x20000, 0x2FA1F), (0x30000, 0x323AF),
     )
-    return "".join(
-        character for character in str(value or "")
-        if not any(start <= ord(character) <= end for start, end in ranges)
-    ).strip()
+    hangul_ranges = (
+        (0x1100, 0x11FF), (0x3130, 0x318F), (0xA960, 0xA97F),
+        (0xAC00, 0xD7AF), (0xD7B0, 0xD7FF),
+    )
+    cleaned: list[str] = []
+    for character in str(value or ""):
+        codepoint = ord(character)
+        if any(start <= codepoint <= end for start, end in han_ranges + hangul_ranges):
+            continue
+        if character.isspace():
+            cleaned.append(" ")
+        elif unicodedata.category(character)[0] in {"P", "S"}:
+            # Keep word boundaries when removing slashes, dashes, symbols, etc.
+            cleaned.append(" ")
+        elif unicodedata.category(character)[0] != "C":
+            cleaned.append(character)
+    return re.sub(r"\s+", " ", "".join(cleaned)).strip()
 
 
-def display_mod_name(name: str, remove_han: bool = False) -> str:
-    """Filter Han characters for display, but keep the original if nothing remains."""
+def display_mod_name(name: str, filter_latin: bool = False) -> str:
+    """Filter the display name only; preserve the source if no Latin text remains."""
     original = str(name or "")
-    if not remove_han:
+    if not filter_latin:
         return original
-    displayed = remove_han_characters(original)
+    displayed = filter_latin_text(original)
     return displayed if displayed else original
 
 
@@ -596,7 +610,7 @@ def sortable_column_key(value: str, column: str, latin_only: bool = False):
     """Natural, case-insensitive key used by clickable Treeview headers."""
     text = str(value or "").strip()
     if latin_only:
-        text = remove_han_characters(text)
+        text = filter_latin_text(text)
     if column in {"current_version", "old_version", "mod_version"}:
         pieces = re.findall(r"\d+|[A-Za-z]+", text)
         if any(piece.isdigit() for piece in pieces):
@@ -1126,7 +1140,7 @@ class ZipExtractorApp:
         self._configure_theme()
         self.root.title("ZipFolderRepair")
         self.root.geometry(self._saved_geometry or "1180x800")
-        self.root.minsize(900, 640)
+        self.root.minsize(760, 640)
 
         shell = tk.Frame(self.root, bg=self.colors["app"])
         shell.pack(fill=BOTH, expand=True)
@@ -1138,29 +1152,33 @@ class ZipExtractorApp:
         main.pack(side=LEFT, fill=BOTH, expand=True)
 
         brand = tk.Frame(sidebar, bg=self.colors["sidebar"])
+        self.brand = brand
         brand.pack(fill=X, padx=18, pady=(24, 28))
-        tk.Label(
+        self.brand_mark = tk.Label(
             brand, text="Z", bg=self.colors["accent"], fg="#FFFFFF",
             font=("Segoe UI", 15, "bold"), width=2, height=1,
-        ).pack(side=LEFT, padx=(0, 10))
-        tk.Label(
+        )
+        self.brand_mark.pack(side=LEFT, padx=(0, 10))
+        self.brand_text = tk.Label(
             brand, text="ZIPFOLDER\nREPAIR", justify=LEFT, anchor="w",
             bg=self.colors["sidebar"], fg=self.colors["text"],
             font=("Segoe UI", 10, "bold"),
-        ).pack(side=LEFT)
+        )
+        self.brand_text.pack(side=LEFT)
 
-        tk.Label(
+        self.workspace_label = tk.Label(
             sidebar, text="WORKSPACE", bg=self.colors["sidebar"], fg=self.colors["muted"],
             font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(fill=X, padx=20, pady=(0, 8))
-        self.nav_buttons: dict[str, tk.Button] = {}
-        navigation = (
-            ("extract", "⇧   Giải nén ZIP"),
-            ("dashboard", "◷   Tổng quan"),
-            ("mods", "▤   Mods cục bộ"),
-            ("history", "☷   Lịch sử hoạt động"),
         )
-        for page_key, label in navigation:
+        self.workspace_label.pack(fill=X, padx=20, pady=(0, 8))
+        self.nav_buttons: dict[str, tk.Button] = {}
+        self._navigation_specs = {
+            "extract": ("⇧", "⇧   Giải nén ZIP"),
+            "dashboard": ("◷", "◷   Tổng quan"),
+            "mods": ("▤", "▤   Mods cục bộ"),
+            "history": ("☷", "☷   Lịch sử hoạt động"),
+        }
+        for page_key, (icon, label) in self._navigation_specs.items():
             button = tk.Button(
                 sidebar, text=label, anchor="w", padx=14, pady=11,
                 bg=self.colors["sidebar"], fg=self.colors["muted"],
@@ -1172,18 +1190,21 @@ class ZipExtractorApp:
             button.pack(fill=X, padx=10, pady=2)
             self.nav_buttons[page_key] = button
 
-        tk.Frame(sidebar, bg=self.colors["border"], height=1).pack(fill=X, padx=16, pady=18)
-        tk.Label(
+        self.sidebar_separator = tk.Frame(sidebar, bg=self.colors["border"], height=1)
+        self.sidebar_separator.pack(fill=X, padx=16, pady=18)
+        self.sidebar_footer = tk.Label(
             sidebar, text="Local workspace", bg=self.colors["sidebar"], fg=self.colors["muted"],
             font=("Segoe UI", 9), anchor="w",
-        ).pack(side="bottom", fill=X, padx=20, pady=(0, 20))
-        tk.Button(
+        )
+        self.sidebar_footer.pack(side="bottom", fill=X, padx=20, pady=(0, 20))
+        self.exit_button = tk.Button(
             sidebar, text="Thoát", anchor="w", padx=14, pady=9,
             bg=self.colors["sidebar"], fg=self.colors["muted"],
             activebackground=self.colors["selected"], activeforeground=self.colors["text"],
             relief="flat", borderwidth=0, highlightthickness=0,
             font=("Segoe UI", 9), cursor="hand2", command=self._on_close,
-        ).pack(side="bottom", fill=X, padx=10, pady=(0, 8))
+        )
+        self.exit_button.pack(side="bottom", fill=X, padx=10, pady=(0, 8))
 
         header = tk.Frame(main, bg=self.colors["app"])
         self.main_header = header
@@ -1374,13 +1395,46 @@ class ZipExtractorApp:
         if compact == self._last_compact_layout:
             return
         self._last_compact_layout = compact
-        self.sidebar.configure(width=184 if compact else 220)
+        self.sidebar.configure(width=66 if compact else 220)
+        if compact:
+            self.brand.pack_configure(padx=8, pady=(14, 18))
+            self.brand_text.pack_forget()
+            self.brand_mark.pack_forget()
+            self.brand_mark.pack(anchor="center")
+            self.workspace_label.configure(text="MENU", anchor="center")
+            self.workspace_label.pack_configure(padx=0, pady=(0, 8))
+            self.sidebar_separator.pack_configure(padx=8, pady=12)
+            self.sidebar_footer.configure(text="●", anchor="center")
+            self.sidebar_footer.pack_configure(padx=0, pady=(0, 14))
+            self.exit_button.configure(text="×", anchor="center", padx=0)
+            self.exit_button.pack_configure(padx=5, pady=(0, 8))
+            for key, button in self.nav_buttons.items():
+                icon, _label = self._navigation_specs[key]
+                button.configure(text=icon, anchor="center", padx=0)
+                button.pack_configure(padx=5, pady=4)
+        else:
+            self.brand.pack_configure(padx=18, pady=(24, 28))
+            self.brand_mark.pack_forget()
+            self.brand_mark.pack(side=LEFT, padx=(0, 10))
+            self.brand_text.pack_forget()
+            self.brand_text.pack(side=LEFT)
+            self.workspace_label.configure(text="WORKSPACE", anchor="w")
+            self.workspace_label.pack_configure(padx=20, pady=(0, 8))
+            self.sidebar_separator.pack_configure(padx=16, pady=18)
+            self.sidebar_footer.configure(text="Local workspace", anchor="w")
+            self.sidebar_footer.pack_configure(padx=20, pady=(0, 20))
+            self.exit_button.configure(text="Thoát", anchor="w", padx=14)
+            self.exit_button.pack_configure(padx=10, pady=(0, 8))
+            for key, button in self.nav_buttons.items():
+                _icon, label = self._navigation_specs[key]
+                button.configure(text=label, anchor="w", padx=14)
+                button.pack_configure(padx=10, pady=2)
         self.main_header.pack_configure(
             padx=18 if compact else 30,
             pady=(18, 12) if compact else (24, 14),
         )
         self.page_host.pack_configure(
-            padx=18 if compact else 30,
+            padx=16 if compact else 30,
             pady=(0, 18) if compact else (0, 24),
         )
 
@@ -1489,7 +1543,7 @@ class ZipExtractorApp:
         ttk.Entry(toolbar, textvariable=search_var, width=28).pack(side=LEFT, fill=X, expand=True)
         ttk.Label(toolbar, text=f"  {label}", style="Muted.TLabel").pack(side=LEFT)
         tk.Checkbutton(
-            toolbar, text="Bỏ chữ Trung", variable=latin_var,
+            toolbar, text="Lọc Latin", variable=latin_var,
             command=lambda key=table_key: self._apply_table_filter(key),
             bg=self.colors["app"], fg=self.colors["muted"],
             activebackground=self.colors["app"], activeforeground=self.colors["text"],
@@ -1577,13 +1631,13 @@ class ZipExtractorApp:
         query = raw_query.casefold()
         use_latin = self._table_latin_vars[table_key].get()
         if use_latin:
-            query = remove_han_characters(query).casefold()
+            query = filter_latin_text(query).casefold()
         query_removed_entirely = bool(raw_query and use_latin and not query)
         for item in tree.get_children(""):
             tree.delete(item)
         visible_count = 0
         for values, tag, searchable in self._table_rows.get(table_key, []):
-            search_text = remove_han_characters(searchable) if use_latin else searchable
+            search_text = filter_latin_text(searchable) if use_latin else searchable
             if query_removed_entirely or (query and query not in search_text.casefold()):
                 continue
             display_values = values
@@ -1592,7 +1646,7 @@ class ZipExtractorApp:
                 and values[5] in {"OK", "OK — tên manifest được ưu tiên"}
             )
             if use_latin and manifest_name_is_displayed:
-                display_values = (display_mod_name(values[0], remove_han=True),) + tuple(values[1:])
+                display_values = (display_mod_name(values[0], filter_latin=True),) + tuple(values[1:])
             tree.insert("", END, values=display_values, tags=(tag,) if tag else ())
             visible_count += 1
         total = len(self._table_rows.get(table_key, []))
