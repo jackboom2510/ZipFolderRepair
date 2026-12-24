@@ -583,6 +583,12 @@ def remove_han_characters(value: str) -> str:
     ).strip()
 
 
+def display_mod_name(name: str, remove_han: bool = False) -> str:
+    """Return the mod name for the table without mutating manifest data."""
+    displayed = remove_han_characters(name) if remove_han else str(name or "")
+    return displayed or "—"
+
+
 def sortable_column_key(value: str, column: str, latin_only: bool = False):
     """Natural, case-insensitive key used by clickable Treeview headers."""
     text = str(value or "").strip()
@@ -1577,7 +1583,14 @@ class ZipExtractorApp:
             search_text = remove_han_characters(searchable) if use_latin else searchable
             if query_removed_entirely or (query and query not in search_text.casefold()):
                 continue
-            tree.insert("", END, values=values, tags=(tag,) if tag else ())
+            display_values = values
+            manifest_name_is_displayed = (
+                table_key == "local"
+                and values[5] in {"OK", "OK — tên manifest được ưu tiên"}
+            )
+            if use_latin and manifest_name_is_displayed:
+                display_values = (display_mod_name(values[0], remove_han=True),) + tuple(values[1:])
+            tree.insert("", END, values=display_values, tags=(tag,) if tag else ())
             visible_count += 1
         total = len(self._table_rows.get(table_key, []))
         self._table_count_vars[table_key].set(
