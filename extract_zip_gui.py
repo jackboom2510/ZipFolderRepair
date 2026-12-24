@@ -619,6 +619,16 @@ def filter_latin_text(value: str) -> str:
     opening_to_closing = {"(": ")", "[": "]"}
     closing_to_opening = {closing: opening for opening, closing in opening_to_closing.items()}
 
+    def is_filtered_script(character: str) -> bool:
+        codepoint = ord(character)
+        return any(start <= codepoint <= end for start, end in han_ranges + hangul_ranges)
+
+    def is_word_character(character: str) -> bool:
+        return (
+            unicodedata.category(character)[0] in {"L", "N", "M"}
+            and not is_filtered_script(character)
+        )
+
     # Keep bracketed groups as structured nodes until filtering tells us whether
     # any searchable/displayable content survives inside each pair.
     root: list[object] = []
@@ -642,18 +652,53 @@ def filter_latin_text(value: str) -> str:
 
     def filter_plain(text: str) -> str:
         cleaned: list[str] = []
-        for character in text:
-            codepoint = ord(character)
-            if any(start <= codepoint <= end for start, end in han_ranges + hangul_ranges):
+        for index, character in enumerate(text):
+            if is_filtered_script(character):
                 continue
             if character.isspace():
                 cleaned.append(" ")
+            elif (
+                character == "-"
+                and index > 0
+                and index + 1 < len(text)
+                and is_word_character(text[index - 1])
+                and is_word_character(text[index + 1])
+            ):
+                cleaned.append(character)
             elif unicodedata.category(character)[0] in {"P", "S"}:
                 # Keep word boundaries when removing punctuation and symbols.
                 cleaned.append(" ")
             elif unicodedata.category(character)[0] != "C":
                 cleaned.append(character)
         return re.sub(r"\s+", " ", "".join(cleaned)).strip()
+
+    def render_preserving_bracket_content(nodes: list[object]) -> str:
+        """Keep punctuation/symbols inside a retained pair; still strip Han/Hangul."""
+        output: list[str] = []
+        plain: list[str] = []
+
+        def flush_plain() -> None:
+            if plain:
+                output.append("".join(
+                    character for character in plain
+                    if not any(
+                        start <= ord(character) <= end
+                        for start, end in han_ranges + hangul_ranges
+                    ) and unicodedata.category(character)[0] != "C"
+                ))
+                plain.clear()
+
+        for node in nodes:
+            if isinstance(node, tuple):
+                flush_plain()
+                opening, closing, body_nodes = node
+                if render(body_nodes).strip():
+                    body = render_preserving_bracket_content(body_nodes).strip()
+                    output.append(opening + body + closing)
+            else:
+                plain.append(str(node))
+        flush_plain()
+        return "".join(output)
 
     def render(nodes: list[object]) -> str:
         output: list[str] = []
@@ -670,7 +715,8 @@ def filter_latin_text(value: str) -> str:
                 opening, closing, body_nodes = node
                 body = render(body_nodes)
                 if body.strip():
-                    output.append(opening + body + closing)
+                    preserved_body = render_preserving_bracket_content(body_nodes)
+                    output.append(opening + preserved_body.strip() + closing)
             else:
                 plain.append(str(node))
         flush_plain()
