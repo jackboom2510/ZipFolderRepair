@@ -4,6 +4,7 @@ import zipfile
 from pathlib import Path
 
 from extract_zip_gui import (
+    display_mod_name,
     extract_zip_recovering_folders,
     parse_manifest,
     remove_han_characters,
@@ -64,6 +65,13 @@ class ManifestRootExtractionTests(unittest.TestCase):
             sortable_column_key("中文Mod 12", "name", latin_only=True),
             sortable_column_key("Mod 12", "name", latin_only=False),
         )
+
+    def test_local_display_name_strips_han_without_changing_source_value(self) -> None:
+        manifest_name = "中文 My Mod"
+        shown_name = display_mod_name(manifest_name, remove_han=True)
+        self.assertEqual(shown_name, "My Mod")
+        self.assertEqual(manifest_name, "中文 My Mod")
+        self.assertEqual(display_mod_name("中文", remove_han=True), "—")
 
     def test_archives_without_manifest_keep_the_zip_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
