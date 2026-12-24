@@ -571,15 +571,36 @@ def scan_local_mod_directories(mods_root: Path) -> list[dict]:
     return results
 
 
-def sortable_column_key(value: str, column: str):
+def remove_han_characters(value: str) -> str:
+    """Remove CJK Han ideographs while retaining Latin text and other symbols."""
+    ranges = (
+        (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF),
+        (0x20000, 0x2FA1F),
+    )
+    return "".join(
+        character for character in str(value or "")
+        if not any(start <= ord(character) <= end for start, end in ranges)
+    ).strip()
+
+
+def sortable_column_key(value: str, column: str, latin_only: bool = False):
     """Natural, case-insensitive key used by clickable Treeview headers."""
     text = str(value or "").strip()
+    if latin_only:
+        text = remove_han_characters(text)
     if column in {"current_version", "old_version", "mod_version"}:
         pieces = re.findall(r"\d+|[A-Za-z]+", text)
         if any(piece.isdigit() for piece in pieces):
             return (0, tuple((0, int(piece)) if piece.isdigit() else (1, piece.casefold()) for piece in pieces))
     if column in {"steam_item_id", "manifest_id"} and text.isdigit():
         return (0, int(text))
+    if column in {"last_downloaded_at", "steam_updated_at"}:
+        match = re.fullmatch(r"(\d{2})/(\d{2}) @ (\d{1,2}):(\d{2}) (am|pm)", text.casefold())
+        if match:
+            day, month, hour, minute = map(int, match.groups()[:4])
+            meridiem = match.group(5)
+            hour = hour % 12 + (12 if meridiem == "pm" else 0)
+            return (0, (month, day, hour, minute))
     return (1, text.casefold())
 
 
@@ -900,6 +921,15 @@ class ZipExtractorApp:
         self._dashboard_signature = None
         self._tree_sort_state: dict[object, tuple[str, bool]] = {}
         self._tree_heading_texts: dict[object, dict[str, str]] = {}
+        self._table_rows: dict[str, list[tuple[tuple, str, str]]] = {}
+        self._table_trees: dict[str, object] = {}
+        self._table_search_vars: dict[str, tk.StringVar] = {}
+        self._table_latin_vars: dict[str, tk.BooleanVar] = {}
+        self._table_count_vars: dict[str, tk.StringVar] = {}
+        self._table_column_vars: dict[str, dict[str, tk.BooleanVar]] = {}
+        self._visible_columns_config = self.app_config.get("visible_columns", {})
+        if not isinstance(self._visible_columns_config, dict):
+            self._visible_columns_config = {}
         self.current_mods_root: Path | None = None
 
         saved_mods_root = self.app_config.get("mods_root", "")
@@ -967,6 +997,10 @@ class ZipExtractorApp:
             "rename_zip": bool(self.rename_zip_var.get()),
             "archives": [str(path) for path in self.archive_paths],
             "window_geometry": geometry,
+            "visible_columns": {
+                table_key: [column for column, variable in variables.items() if variable.get()]
+                for table_key, variables in self._table_column_vars.items()
+            },
         }
         try:
             save_app_config(config, self.config_path)
@@ -1115,6 +1149,7 @@ class ZipExtractorApp:
             ("extract", "⇧   Giải nén ZIP"),
             ("dashboard", "◷   Tổng quan"),
             ("mods", "▤   Mods cục bộ"),
+            ("history", "☷   Lịch sử hoạt động"),
         )
         for page_key, label in navigation:
             button = tk.Button(
@@ -1158,7 +1193,7 @@ class ZipExtractorApp:
         self.page_host = ttk.Frame(main, style="App.TFrame")
         self.page_host.pack(fill=BOTH, expand=True, padx=30, pady=(0, 24))
         self.pages: dict[str, ttk.Frame] = {}
-        for page_key in ("extract", "dashboard", "mods"):
+        for page_key in ("extract", "dashboard", "mods", "history"):
             self.pages[page_key] = ttk.Frame(
                 self.page_host, style="App.TFrame", padding=(0, 4, 0, 0)
             )
@@ -1166,6 +1201,7 @@ class ZipExtractorApp:
         outer = self.pages["extract"]
         dashboard_tab = self.pages["dashboard"]
         local_mods_tab = self.pages["mods"]
+        history_tab = self.pages["history"]
 
         zip_panel = RoundedPanel(
             outer, app_background=self.colors["app"], surface=self.colors["surface"],
@@ -1312,8 +1348,9 @@ class ZipExtractorApp:
         )
         self.extract_button.pack(side=LEFT)
         self._build_dashboard(dashboard_tab)
-        self._refresh_dashboard(force=True)
         self._build_local_mods_ui(local_mods_tab)
+        self._build_history_ui(history_tab)
+        self._refresh_dashboard(force=True)
         self._update_rename_zip_state()
         if self.current_mods_root and self.current_mods_root.is_dir():
             self._scan_local_mods()
@@ -1343,6 +1380,7 @@ class ZipExtractorApp:
             "extract": ("Giải nén ZIP", "Giải nén và sắp xếp mod vào thư mục Mods."),
             "dashboard": ("Tổng quan", "Theo dõi các mod đã xử lý và version."),
             "mods": ("Mods cục bộ", "Xem mod đã cài và thông tin trong manifest."),
+            "history": ("Lịch sử hoạt động", "Tìm kiếm toàn bộ các lần xử lý ZIP đã ghi log."),
         }
         for frame in self.pages.values():
             frame.pack_forget()
@@ -1430,6 +1468,123 @@ class ZipExtractorApp:
         if hasattr(self, "rename_zip_toggle"):
             self._draw_rename_zip_toggle()
 
+    def _make_table_toolbar(self, parent, table_key: str, label: str) -> None:
+        toolbar = tk.Frame(parent, bg=self.colors["app"])
+        toolbar.pack(fill=X, pady=(0, 8))
+        search_var = tk.StringVar(value="")
+        latin_var = tk.BooleanVar(value=False)
+        count_var = tk.StringVar(value="0 mục")
+        self._table_search_vars[table_key] = search_var
+        self._table_latin_vars[table_key] = latin_var
+        self._table_count_vars[table_key] = count_var
+        ttk.Entry(toolbar, textvariable=search_var, width=28).pack(side=LEFT, fill=X, expand=True)
+        ttk.Label(toolbar, text=f"  {label}", style="Muted.TLabel").pack(side=LEFT)
+        tk.Checkbutton(
+            toolbar, text="Bỏ chữ Trung", variable=latin_var,
+            command=lambda key=table_key: self._apply_table_filter(key),
+            bg=self.colors["app"], fg=self.colors["muted"],
+            activebackground=self.colors["app"], activeforeground=self.colors["text"],
+            selectcolor=self.colors["surface"], font=("Segoe UI", 9),
+            relief="flat", borderwidth=0,
+        ).pack(side=LEFT, padx=(10, 4))
+        RoundedButton(
+            toolbar, "Cột hiển thị", lambda key=table_key: self._open_column_picker(key),
+            width=104, canvas_background=self.colors["app"],
+            background=self.colors["surface"], foreground=self.colors["text"],
+            border=self.colors["border"], hover_background=self.colors["selected"],
+        ).pack(side=LEFT, padx=(4, 10))
+        ttk.Label(toolbar, textvariable=count_var, style="Muted.TLabel").pack(side=RIGHT)
+        search_var.trace_add(
+            "write", lambda *_args, key=table_key: self._apply_table_filter(key)
+        )
+
+    def _register_table(self, tree, table_key: str, specs: tuple) -> None:
+        columns = tuple(item[0] for item in specs)
+        saved = self._visible_columns_config.get(table_key)
+        if not isinstance(saved, list):
+            saved = list(columns)
+        visible = set(column for column in saved if column in columns) or {columns[0]}
+        variables = {
+            column: tk.BooleanVar(value=column in visible) for column in columns
+        }
+        self._table_column_vars[table_key] = variables
+        self._table_trees[table_key] = tree
+        self._table_rows[table_key] = []
+        tree.configure(displaycolumns=tuple(column for column in columns if column in visible))
+
+    def _open_column_picker(self, table_key: str) -> None:
+        tree = self._table_trees.get(table_key)
+        if tree is None:
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Cột hiển thị")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.configure(bg=self.colors["surface"])
+        panel = RoundedPanel(
+            dialog, app_background=self.colors["app"], surface=self.colors["surface"],
+            border=self.colors["border"], radius=14,
+        )
+        panel.pack(fill=BOTH, expand=True, padx=10, pady=10)
+        ttk.Label(
+            panel.content, text="Chọn các cột cần xem", style="Card.TLabel",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 7))
+        variables = self._table_column_vars[table_key]
+        for column, variable in variables.items():
+            label = self._tree_heading_texts.get(tree, {}).get(column, column)
+            tk.Checkbutton(
+                panel.content, text=label, variable=variable,
+                command=lambda key=table_key: self._apply_column_visibility(key),
+                anchor="w", bg=self.colors["surface"], fg=self.colors["text"],
+                activebackground=self.colors["surface"], selectcolor=self.colors["accent_soft"],
+                font=("Segoe UI", 9), relief="flat", borderwidth=0,
+            ).pack(fill=X, pady=1)
+        RoundedButton(
+            panel.content, "Đóng", dialog.destroy, width=76,
+            canvas_background=self.colors["surface"], background=self.colors["accent"],
+            foreground="#FFFFFF", border=self.colors["accent"],
+            hover_background=self.colors["accent_hover"], bold=True,
+        ).pack(anchor="e", pady=(8, 0))
+        dialog.grab_set()
+
+    def _apply_column_visibility(self, table_key: str) -> None:
+        variables = self._table_column_vars.get(table_key, {})
+        visible = [column for column, variable in variables.items() if variable.get()]
+        if not visible and variables:
+            first_column = next(iter(variables))
+            variables[first_column].set(True)
+            visible = [first_column]
+        tree = self._table_trees.get(table_key)
+        if tree is not None:
+            tree.configure(displaycolumns=tuple(visible))
+        self._queue_config_save()
+
+    def _apply_table_filter(self, table_key: str) -> None:
+        tree = self._table_trees.get(table_key)
+        if tree is None:
+            return
+        raw_query = self._table_search_vars[table_key].get().strip()
+        query = raw_query.casefold()
+        use_latin = self._table_latin_vars[table_key].get()
+        if use_latin:
+            query = remove_han_characters(query).casefold()
+        query_removed_entirely = bool(raw_query and use_latin and not query)
+        for item in tree.get_children(""):
+            tree.delete(item)
+        visible_count = 0
+        for values, tag, searchable in self._table_rows.get(table_key, []):
+            search_text = remove_han_characters(searchable) if use_latin else searchable
+            if query_removed_entirely or (query and query not in search_text.casefold()):
+                continue
+            tree.insert("", END, values=values, tags=(tag,) if tag else ())
+            visible_count += 1
+        total = len(self._table_rows.get(table_key, []))
+        self._table_count_vars[table_key].set(
+            f"{visible_count}/{total} mục" if query else f"{total} mục"
+        )
+        self._reapply_tree_sort(tree)
+
     def _make_tree_sortable(self, tree, columns) -> None:
         self._tree_heading_texts[tree] = {
             column: tree.heading(column, "text") for column in columns
@@ -1445,18 +1600,16 @@ class ZipExtractorApp:
         reverse = not previous[1] if previous and previous[0] == column else False
         self._tree_sort_state[tree] = (column, reverse)
         for key, label in self._tree_heading_texts.get(tree, {}).items():
-            suffix = " ↓" if reverse else " ↑" if key == column else ""
-            # Reset non-active headings, and show sort direction on the active one.
-            if key != column:
-                suffix = ""
+            suffix = (" ↓" if reverse else " ↑") if key == column else ""
             tree.heading(key, text=f"{label}{suffix}")
         self._sort_treeview(tree, column, reverse)
 
-    @staticmethod
-    def _sort_treeview(tree, column: str, reverse: bool = False) -> None:
+    def _sort_treeview(self, tree, column: str, reverse: bool = False) -> None:
         unknown_values = {"", "unknown", "none", "n/a", "-"}
         known_items = []
         unknown_items = []
+        table_key = next((key for key, value in self._table_trees.items() if value is tree), None)
+        latin_only = bool(table_key and self._table_latin_vars[table_key].get())
         for item in tree.get_children(""):
             value = str(tree.set(item, column) or "").strip()
             if value.casefold() in unknown_values:
@@ -1464,7 +1617,9 @@ class ZipExtractorApp:
             else:
                 known_items.append(item)
         known_items.sort(
-            key=lambda item: sortable_column_key(tree.set(item, column), column),
+            key=lambda item: sortable_column_key(
+                tree.set(item, column), column, latin_only=latin_only
+            ),
             reverse=reverse,
         )
         for index, item in enumerate(known_items + unknown_items):
@@ -1476,51 +1631,37 @@ class ZipExtractorApp:
             self._sort_treeview(tree, state[0], state[1])
 
     def _build_dashboard(self, parent) -> None:
-        header = ttk.Frame(parent, style="App.TFrame")
-        header.pack(fill=X, pady=(0, 10))
+        columns = (
+            ("record_id", "Log ID", 95), ("name", "Mod", 220),
+            ("author", "Author", 120), ("steam_item_id", "Workshop ID", 105),
+            ("manifest_mod_id", "Manifest ID", 120),
+            ("last_downloaded_at", "Last downloaded", 175),
+            ("current_version", "Current", 100), ("old_version", "Old", 90),
+            ("version_status", "Status", 130), ("steam_updated_at", "Steam Workshop updated", 180),
+        )
+        toolbar = ttk.Frame(parent, style="App.TFrame")
+        toolbar.pack(fill=X, pady=(0, 4))
         ttk.Label(
-            header,
-            text="Current là bản vừa tải · Old là bản đã cài trước đó.",
+            toolbar, text="Current là bản vừa tải · Old là bản cài trước đó.",
             style="Muted.TLabel",
         ).pack(side=LEFT)
         RoundedButton(
-            header, "Làm mới", lambda: self._refresh_dashboard(force=True), width=94,
+            toolbar, "Làm mới", lambda: self._refresh_dashboard(force=True), width=90,
             canvas_background=self.colors["app"], background=self.colors["surface"],
             foreground=self.colors["text"], border=self.colors["border"],
             hover_background=self.colors["selected"],
-        ).pack(side="right")
-
-        panes = ttk.Panedwindow(parent, orient="vertical")
-        panes.pack(fill=BOTH, expand=True)
-        table_frame = ttk.Frame(panes)
-        log_frame = ttk.Frame(panes)
-        panes.add(table_frame, weight=3)
-        panes.add(log_frame, weight=2)
-
-        columns = (
-            "record_id", "name", "author", "steam_item_id", "manifest_mod_id",
-            "last_downloaded_at", "current_version", "old_version",
-            "version_status", "steam_updated_at",
-        )
+        ).pack(side=RIGHT)
+        self._make_table_toolbar(parent, "dashboard", "tìm trong Tổng quan")
+        table_frame = ttk.Frame(parent)
+        table_frame.pack(fill=BOTH, expand=True)
         self.dashboard_tree = ttk.Treeview(
-            table_frame, columns=columns, show="headings", height=12
+            table_frame, columns=tuple(item[0] for item in columns), show="headings", height=20
         )
-        headings = {
-            "record_id": ("Log ID", 95),
-            "name": ("Mod", 220),
-            "author": ("Author", 120),
-            "steam_item_id": ("Workshop ID", 105),
-            "manifest_mod_id": ("Manifest ID", 120),
-            "last_downloaded_at": ("Last downloaded", 175),
-            "current_version": ("Current", 100),
-            "old_version": ("Old", 90),
-            "version_status": ("Status", 130),
-            "steam_updated_at": ("Steam Workshop updated", 180),
-        }
-        for column, (title, width) in headings.items():
-            self.dashboard_tree.heading(column, text=title)
-            self.dashboard_tree.column(column, width=width, minwidth=75, stretch=False)
-        self._make_tree_sortable(self.dashboard_tree, columns)
+        for key, title, width in columns:
+            self.dashboard_tree.heading(key, text=title)
+            self.dashboard_tree.column(key, width=width, minwidth=75, stretch=False)
+        self._register_table(self.dashboard_tree, "dashboard", columns)
+        self._make_tree_sortable(self.dashboard_tree, tuple(item[0] for item in columns))
         tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.dashboard_tree.yview)
         tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.dashboard_tree.xview)
         self.dashboard_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
@@ -1533,30 +1674,46 @@ class ZipExtractorApp:
         self.dashboard_tree.tag_configure("updated", foreground="#b42318")
         self.dashboard_tree.tag_configure("current", foreground="#16794b")
         self.dashboard_tree.tag_configure("downgraded", foreground="#9a6700")
-
-        ttk.Label(log_frame, text="Log hoạt động (tự làm mới khi log thay đổi)").pack(
-            anchor="w", pady=(8, 4)
-        )
-        text_frame = ttk.Frame(log_frame)
-        text_frame.pack(fill=BOTH, expand=True)
-        self.dashboard_log_text = tk.Text(
-            text_frame, height=10, wrap="none", state="disabled",
-            bg=self.colors["surface"], fg=self.colors["text"],
-            insertbackground=self.colors["text"], selectbackground=self.colors["accent_soft"],
-            relief="flat", borderwidth=0, highlightthickness=1,
-            highlightbackground=self.colors["border"], font=("Segoe UI", 9), padx=10, pady=8,
-        )
-        log_y = ttk.Scrollbar(text_frame, orient="vertical", command=self.dashboard_log_text.yview)
-        log_x = ttk.Scrollbar(text_frame, orient="horizontal", command=self.dashboard_log_text.xview)
-        self.dashboard_log_text.configure(yscrollcommand=log_y.set, xscrollcommand=log_x.set)
-        self.dashboard_log_text.grid(row=0, column=0, sticky="nsew")
-        log_y.grid(row=0, column=1, sticky="ns")
-        log_x.grid(row=1, column=0, sticky="ew")
-        text_frame.rowconfigure(0, weight=1)
-        text_frame.columnconfigure(0, weight=1)
-
         self.dashboard_status_var = tk.StringVar(value=f"Log: {self.log_path}")
         ttk.Label(parent, textvariable=self.dashboard_status_var, wraplength=940).pack(
+            anchor="w", pady=(6, 0)
+        )
+
+    def _build_history_ui(self, parent) -> None:
+        columns = (
+            ("last_downloaded_at", "Thời gian", 175), ("name", "Mod", 210),
+            ("author", "Author", 120), ("steam_item_id", "Workshop ID", 105),
+            ("manifest_mod_id", "Manifest ID", 120), ("current_version", "Current", 95),
+            ("old_version", "Old", 85), ("version_status", "Status", 120),
+            ("steam_updated_at", "Steam updated", 175), ("archive_path", "ZIP nguồn", 180),
+            ("mod_folder", "Thư mục mod", 180), ("manifest_path", "Manifest", 150),
+            ("manifest_error", "Lỗi manifest", 220), ("steam_lookup_error", "Lỗi Steam", 220),
+        )
+        self._make_table_toolbar(parent, "history", "tìm toàn bộ lịch sử")
+        table_frame = ttk.Frame(parent)
+        table_frame.pack(fill=BOTH, expand=True)
+        self.history_tree = ttk.Treeview(
+            table_frame, columns=tuple(item[0] for item in columns), show="headings", height=22
+        )
+        for key, title, width in columns:
+            self.history_tree.heading(key, text=title)
+            self.history_tree.column(key, width=width, minwidth=80, stretch=False)
+        self._register_table(self.history_tree, "history", columns)
+        self._make_tree_sortable(self.history_tree, tuple(item[0] for item in columns))
+        tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.history_tree.yview)
+        tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.history_tree.xview)
+        self.history_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
+        self.history_tree.grid(row=0, column=0, sticky="nsew")
+        tree_y.grid(row=0, column=1, sticky="ns")
+        tree_x.grid(row=1, column=0, sticky="ew")
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+        self.history_tree.tag_configure("unknown", foreground="#9a6700")
+        self.history_tree.tag_configure("updated", foreground="#b42318")
+        self.history_tree.tag_configure("current", foreground="#16794b")
+        self.history_tree.tag_configure("downgraded", foreground="#9a6700")
+        self.history_status_var = tk.StringVar(value=f"Log: {self.log_path}")
+        ttk.Label(parent, textvariable=self.history_status_var, wraplength=940).pack(
             anchor="w", pady=(6, 0)
         )
 
@@ -1569,9 +1726,13 @@ class ZipExtractorApp:
         if not force and signature == self._dashboard_signature:
             return
         self._dashboard_signature = signature
-
         try:
             records = read_mod_log(self.log_path)
+            for record in records:
+                for field_name in ("archive_path", "mod_folder", "manifest_path"):
+                    value = record.get(field_name)
+                    if isinstance(value, str) and value:
+                        record[field_name] = value.replace("\\", "/").rsplit("/", 1)[-1]
         except OSError as exc:
             records = []
             self.dashboard_status_var.set(f"Không đọc được log {self.log_path}: {exc}")
@@ -1579,65 +1740,49 @@ class ZipExtractorApp:
         latest_by_mod: dict[str, dict] = {}
         for record in records:
             key = (
-                record.get("steam_item_id")
-                or record.get("manifest_mod_id")
-                or record.get("name")
-                or record.get("record_id")
+                record.get("steam_item_id") or record.get("manifest_mod_id")
+                or record.get("name") or record.get("record_id")
             )
             latest_by_mod[str(key)] = record
-        rows = sorted(
+        latest_rows = sorted(
             latest_by_mod.values(),
             key=lambda record: record.get("last_downloaded_at") or "",
             reverse=True,
         )
-        for item in self.dashboard_tree.get_children():
-            self.dashboard_tree.delete(item)
-        for record in rows:
-            status = record.get("version_status") or "Unknown"
-            tag = "unknown"
-            if status == "Unchanged":
-                tag = "current"
-            elif status == "Updated":
-                tag = "updated"
-            elif status == "Downgraded":
-                tag = "downgraded"
-            values = (
-                record.get("record_id") or "Unknown",
-                record.get("name") or "Unknown",
-                record.get("author") or "Unknown",
-                record.get("steam_item_id") or "Unknown",
+        self._table_rows["dashboard"] = [
+            ((
+                record.get("record_id") or "Unknown", record.get("name") or "Unknown",
+                record.get("author") or "Unknown", record.get("steam_item_id") or "Unknown",
                 record.get("manifest_mod_id") or "Unknown",
                 format_local_datetime(record.get("last_downloaded_at")),
-                record.get("current_version") or "Unknown",
-                record.get("old_version") or "Unknown",
-                status,
+                record.get("current_version") or "Unknown", record.get("old_version") or "Unknown",
+                record.get("version_status") or "Unknown",
                 format_local_datetime(record.get("steam_updated_at")),
+            ), record.get("version_status") or "Unknown", " ".join(str(value or "") for value in record.values()))
+            for record in latest_rows
+        ]
+        self._table_rows["history"] = []
+        for record in reversed(records):
+            status = record.get("version_status") or "Unknown"
+            values = (
+                format_local_datetime(record.get("last_downloaded_at")),
+                record.get("name") or "Unknown", record.get("author") or "Unknown",
+                record.get("steam_item_id") or "Unknown", record.get("manifest_mod_id") or "Unknown",
+                record.get("current_version") or "Unknown", record.get("old_version") or "Unknown",
+                status, format_local_datetime(record.get("steam_updated_at")),
+                record.get("archive_path") or "", record.get("mod_folder") or "",
+                record.get("manifest_path") or "", record.get("manifest_error") or "",
+                record.get("steam_lookup_error") or "",
             )
-            self.dashboard_tree.insert("", END, values=values, tags=(tag,))
-        self._reapply_tree_sort(self.dashboard_tree)
-
-        self.dashboard_log_text.configure(state="normal")
-        self.dashboard_log_text.delete("1.0", END)
-        for record in records[-200:]:
-            line = (
-                f"{format_local_datetime(record.get('last_downloaded_at'))} | "
-                f"{record.get('name') or 'Unknown'} by {record.get('author') or 'Unknown'} | "
-                f"Workshop {record.get('steam_item_id') or 'Unknown'} | "
-                f"Current {record.get('current_version') or 'Unknown'} | "
-                f"Old {record.get('old_version') or 'Unknown'} "
-                f"[{record.get('version_status') or 'Unknown'}] | "
-                f"Steam updated {format_local_datetime(record.get('steam_updated_at'))}"
+            self._table_rows["history"].append(
+                (values, status, " ".join(str(value or "") for value in record.values()))
             )
-            if record.get("manifest_error"):
-                line += f" | {record['manifest_error']}"
-            if record.get("steam_lookup_error"):
-                line += f" | Steam lookup: {record['steam_lookup_error']}"
-            self.dashboard_log_text.insert(END, line + "\n")
-        self.dashboard_log_text.configure(state="disabled")
-        self.dashboard_log_text.see(END)
+        self._apply_table_filter("dashboard")
+        self._apply_table_filter("history")
         self.dashboard_status_var.set(
-            f"{len(rows)} mod • {len(records)} log entries • {self.log_path}"
+            f"{len(latest_rows)} mod • {len(records)} log entries • {self.log_path}"
         )
+        self.history_status_var.set(f"{len(records)} bản ghi • {self.log_path}")
 
     def _build_local_mods_ui(self, parent) -> None:
         root_row = ttk.Frame(parent, style="App.TFrame")
@@ -1660,23 +1805,22 @@ class ZipExtractorApp:
         ).pack(side=LEFT, padx=(8, 0))
 
         columns = (
-            "mod_name", "folder_name", "manifest_id", "author", "mod_version", "manifest_status"
+            ("mod_name", "Tên mod (manifest)", 260), ("folder_name", "Tên thư mục", 220),
+            ("manifest_id", "Manifest ID", 150), ("author", "Author", 180),
+            ("mod_version", "ModVersion", 120), ("manifest_status", "Manifest", 190),
+            ("folder_path", "Đường dẫn", 250),
         )
+        self._make_table_toolbar(parent, "local", "tìm trong Mods cục bộ")
         table_frame = ttk.Frame(parent)
         table_frame.pack(fill=BOTH, expand=True)
-        self.local_mod_tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=20)
-        definitions = {
-            "mod_name": ("Tên mod (ưu tiên manifest)", 260),
-            "folder_name": ("Tên thư mục", 220),
-            "manifest_id": ("Manifest ID", 150),
-            "author": ("Author", 180),
-            "mod_version": ("ModVersion", 120),
-            "manifest_status": ("Manifest", 190),
-        }
-        for column, (label, width) in definitions.items():
-            self.local_mod_tree.heading(column, text=label)
-            self.local_mod_tree.column(column, width=width, minwidth=90, stretch=False)
-        self._make_tree_sortable(self.local_mod_tree, columns)
+        self.local_mod_tree = ttk.Treeview(
+            table_frame, columns=tuple(item[0] for item in columns), show="headings", height=20
+        )
+        for key, title, width in columns:
+            self.local_mod_tree.heading(key, text=title)
+            self.local_mod_tree.column(key, width=width, minwidth=80, stretch=False)
+        self._register_table(self.local_mod_tree, "local", columns)
+        self._make_tree_sortable(self.local_mod_tree, tuple(item[0] for item in columns))
         tree_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.local_mod_tree.yview)
         tree_x = ttk.Scrollbar(table_frame, orient="horizontal", command=self.local_mod_tree.xview)
         self.local_mod_tree.configure(yscrollcommand=tree_y.set, xscrollcommand=tree_x.set)
@@ -1722,9 +1866,6 @@ class ZipExtractorApp:
             )
             return
         self.current_mods_root = root
-        for item in self.local_mod_tree.get_children():
-            self.local_mod_tree.delete(item)
-
         try:
             rows = scan_local_mod_directories(root)
         except OSError as exc:
@@ -1732,6 +1873,7 @@ class ZipExtractorApp:
                 "Không thể quét Mods", f"Không đọc được thư mục {root}: {exc}", parent=self.root
             )
             return
+        table_rows = []
         for row in rows:
             status = row["manifest_status"]
             if status.startswith("Không có"):
@@ -1743,16 +1885,13 @@ class ZipExtractorApp:
             else:
                 tag = ""
             values = (
-                row["mod_name"],
-                row["folder_name"],
-                row.get("manifest_id") or "Unknown",
-                row.get("author") or "Unknown",
-                row.get("mod_version") or "Unknown",
-                status,
+                row["mod_name"], row["folder_name"], row.get("manifest_id") or "Unknown",
+                row.get("author") or "Unknown", row.get("mod_version") or "Unknown",
+                status, row.get("folder_path") or "",
             )
-            self.local_mod_tree.insert("", END, values=values, tags=(tag,) if tag else ())
-        self._reapply_tree_sort(self.local_mod_tree)
-
+            table_rows.append((values, tag, " ".join(str(value or "") for value in row.values())))
+        self._table_rows["local"] = table_rows
+        self._apply_table_filter("local")
         manifest_count = sum(1 for row in rows if row["has_manifest"])
         self.local_mod_status_var.set(
             f"Đã quét {len(rows)} folder trong {root} • {manifest_count} có manifest.xml"
@@ -2192,10 +2331,20 @@ def resource_path(relative_path: str) -> Path:
 
 
 def main() -> None:
-    """Start the responsive local web application."""
-    from web_server import run_server
-
-    run_server()
+    if tk is None:
+        raise SystemExit(
+            "Không tìm thấy Tkinter. Hãy dùng bản Python có cài Tkinter "
+            "(Python chính thức trên Windows thường đã có sẵn)."
+        )
+    root = tk.Tk()
+    try:
+        root.iconbitmap(default=str(resource_path("assets/zip_folder_repair.ico")))
+    except tk.TclError:
+        # The executable icon is still embedded even if the window manager
+        # doesn't support setting an ICO as the Tk window icon.
+        pass
+    ZipExtractorApp(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":

@@ -1,29 +1,22 @@
 # Build and use ZipFolderRepair
 
-ZipFolderRepair is a local web application. The Python process handles ZIP inspection and file operations; the browser provides a responsive interface. It uses Python's standard library for the server and ZIP processing.
+ZipFolderRepair remains a Python desktop application using Tkinter and the standard library.
 
-## Run from source
+## Build on Windows
 
-1. Install Python 3.
-2. Run `python extract_zip_gui.py` from this folder.
-3. The app opens `http://127.0.0.1:8765` in your default browser. Close the terminal or stop the process to exit.
-
-The web UI works locally and does not upload the selected ZIPs to a remote service. Enter each ZIP's full local path on its own line and enter the existing destination Mods directory. This direct-path workflow also allows the app to safely rename the original ZIP after extraction.
-
-## Build the Windows executable
-
-1. Install Python 3 from python.org and include the Python Launcher (`py`).
+1. Install Python 3 from python.org and include the Python Launcher (`py`) and Tcl/Tk.
 2. Double-click `build_windows.bat` (or run it from Command Prompt).
-3. The one-file executable is created at `dist\\ZipFolderRepair.exe` and opens the local web interface.
+3. The one-file executable is created at `dist\\ZipFolderRepair.exe` with the app icon.
 
-PyInstaller builds for the operating system on which it runs; it does not cross-compile a Windows `.exe` from Linux.
+Run from source with `python extract_zip_gui.py`. PyInstaller builds for the operating system on which it runs; it does not cross-compile a Windows `.exe` from Linux.
 
 ## Features
 
-- The default **Tự động** naming policy looks up a numeric ZIP stem on Steam first, then uses `Name` from `manifest.xml`, and finally falls back to the ZIP filename. Explicit Steam, Manifest, and ZIP-name modes remain available.
-- The app finds `manifest.xml` at any ZIP depth. Its containing directory becomes the mod root: files at that level and everything below it are extracted together, while wrapper directories above the manifest are omitted. If the archive has no manifest, it extracts from the ZIP root.
-- Existing destination folders can be replaced, skipped, or kept as a named copy; the user can cancel the whole batch. ZIP rename never overwrites an existing source file and is applied only after successful extraction.
-- The **Tổng quan**, **Mods cục bộ**, and **Lịch sử hoạt động** pages support search, sorting, and configurable visible columns. The **Bỏ chữ Trung** option removes Han characters only from search/sort comparison strings; original names and logs remain unchanged.
-- The full activity history is searchable. The persistent JSON Lines log is stored at `~/.zip_folder_repair/mods_log.jsonl`; app preferences are stored at `~/.zip_folder_repair/config.json`.
-- The web layout adapts to desktop and narrow screens. Data tables scroll horizontally when needed, and the application remains on the user's computer.
-- Version tracking compares Current (the extracted version) with Old (the version in the matching installed mod's manifest). The dashboard shows Workshop timestamps and local extraction time in `DD/MM @ hh:mm am/pm` format.
+- Choose one or more ZIP files and a parent Mods directory. The selected Mods folder is kept after extraction and restored on the next launch.
+- Smart naming is the default: for a numeric ZIP stem, try the Steam Workshop title first; otherwise use `Name` in `manifest.xml`, then fall back to the ZIP filename. Explicit Steam, Manifest, and ZIP-name modes remain available.
+- When the archive contains `manifest.xml`, the directory containing it becomes the mod root. Files at the same level and all descendants are grouped into one mod folder; wrapper directories above that root are omitted. If no manifest is found, extraction uses the ZIP root.
+- Existing destination folders can be replaced, skipped, or kept as a named copy, with an option to cancel the whole batch. Renaming the original ZIP is only done after successful extraction and never overwrites an existing file.
+- The **Tổng quan**, **Mods cục bộ**, and **Lịch sử hoạt động** pages include search, clickable sorting, per-table column visibility, and a **Bỏ chữ Trung** option that removes Han characters only from search/sort comparison text. Original names and files are unchanged.
+- The complete activity history is searchable. New log entries store archive/folder basenames rather than absolute profile paths. The JSON Lines log is at `~/.zip_folder_repair/mods_log.jsonl`; preferences and visible-column choices are stored in `~/.zip_folder_repair/config.json`.
+- The UI keeps its custom rounded Tkinter controls and responsive mode-card layout. Data tables use horizontal scrolling when the window is narrow.
+- Version tracking compares Current (the extracted version) with Old (the installed version found from a matching mod manifest). Times are displayed in local `DD/MM @ hh:mm am/pm` format.
