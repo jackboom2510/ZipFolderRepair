@@ -71,7 +71,7 @@ class ManifestRootExtractionTests(unittest.TestCase):
         shown_name = display_mod_name(manifest_name, remove_han=True)
         self.assertEqual(shown_name, "My Mod")
         self.assertEqual(manifest_name, "中文 My Mod")
-        self.assertEqual(display_mod_name("中文", remove_han=True), "—")
+        self.assertEqual(display_mod_name("中文", remove_han=True), "中文")
 
     def test_archives_without_manifest_keep_the_zip_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -584,9 +584,12 @@ def remove_han_characters(value: str) -> str:
 
 
 def display_mod_name(name: str, remove_han: bool = False) -> str:
-    """Return the mod name for the table without mutating manifest data."""
-    displayed = remove_han_characters(name) if remove_han else str(name or "")
-    return displayed or "—"
+    """Filter Han characters for display, but keep the original if nothing remains."""
+    original = str(name or "")
+    if not remove_han:
+        return original
+    displayed = remove_han_characters(original)
+    return displayed if displayed else original
 
 
 def sortable_column_key(value: str, column: str, latin_only: bool = False):
