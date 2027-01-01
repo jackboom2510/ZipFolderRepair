@@ -50,6 +50,8 @@ class ExtractionJob:
     steam_metadata: dict = field(default_factory=dict)
     replace_existing: bool = False
     archive_rename_to: Path | None = None
+    archive_parts: list[Path] = field(default_factory=list)
+    archive_rename_targets: list[Path | None] = field(default_factory=list)
 
 
 def fetch_steam_workshop_details(workshop_id: str) -> dict:
@@ -200,6 +202,52 @@ def manifest_name_from_archive(archive_path: Path) -> tuple[str | None, str | No
     return manifest.get("name"), manifest.get("manifest_error")
 
 
+def group_split_archives(archive_paths: list[Path]) -> list[list[Path]]:
+    """Group selected ``name (n).zip`` parts with their unnumbered first ZIP."""
+    by_location: dict[tuple[str, str], list[tuple[int, Path]]] = {}
+    for archive in archive_paths:
+        match = re.fullmatch(r"(.+) \(([1-9]\d*)\)", archive.stem)
+        if match:
+            base = match.group(1)
+            part_number = int(match.group(2))
+            key = (os.path.normcase(str(archive.parent.resolve())).casefold(), base.casefold())
+            by_location.setdefault(key, []).append((part_number, archive))
+
+    first_by_location = {
+        (os.path.normcase(str(archive.parent.resolve())).casefold(), archive.stem.casefold()): archive
+        for archive in archive_paths
+        if not re.fullmatch(r"(.+) \(([1-9]\d*)\)", archive.stem)
+    }
+    groups_by_first: dict[Path, list[Path]] = {}
+    for key, numbered_parts in by_location.items():
+        first = first_by_location.get(key)
+        if first is None:
+            names = ", ".join(path.name for _, path in sorted(numbered_parts))
+            raise ValueError(
+                f"Thiếu file ZIP đầu tiên '{numbered_parts[0][1].stem.rsplit(' (', 1)[0]}.zip' "
+                f"cho các phần: {names}. Hãy chọn cả file không có số thứ tự."
+            )
+        numbered_parts.sort(key=lambda item: item[0])
+        numbers = [number for number, _path in numbered_parts]
+        expected = list(range(1, numbers[-1] + 1))
+        if numbers != expected:
+            missing = sorted(set(expected) - set(numbers))
+            raise ValueError(
+                f"Thiếu phần ZIP số {', '.join(map(str, missing))} cho '{first.stem}'."
+            )
+        groups_by_first[first] = [first, *(path for _, path in numbered_parts)]
+
+    consumed = {part for parts in groups_by_first.values() for part in parts}
+    groups: list[list[Path]] = []
+    for archive in archive_paths:
+        if archive in consumed:
+            if archive in groups_by_first:
+                groups.append(groups_by_first[archive])
+            continue
+        groups.append([archive])
+    return groups
+
+
 def prepare_extraction_jobs(
     archive_paths: list[Path],
     output_root: Path,
@@ -209,7 +257,22 @@ def prepare_extraction_jobs(
     use_manifest_name: bool = False,
     use_smart_name: bool = False,
 ) -> list[ExtractionJob]:
-    """Build one output folder per archive using the requested naming policy."""
+    """Build one output folder per mod; numbered split ZIPs share one job."""
+    archive_groups = group_split_archives(archive_paths)
+    for parts in archive_groups:
+        if len(parts) < 2:
+            continue
+        manifests = [manifest_from_archive(part) for part in parts]
+        known_ids = {
+            str(manifest.get("manifest_id") or "").strip().casefold()
+            for manifest in manifests
+            if manifest.get("manifest_id")
+        }
+        if len(known_ids) > 1:
+            raise ValueError(
+                "Các ZIP được đánh dấu là nhiều phần nhưng Manifest ID không khớp: "
+                + ", ".join(part.name for part in parts)
+            )
     metadata_cache: dict[str, dict] = {}
     used_names: set[str] = set()
     jobs: list[ExtractionJob] = []
@@ -222,7 +285,8 @@ def prepare_extraction_jobs(
     if rename_archives and not enabled_modes:
         raise ValueError("Hãy chọn chế độ tên Steam, tự động hoặc manifest để đổi tên ZIP.")
 
-    for index, archive in enumerate(archive_paths, start=1):
+    for index, archive_parts in enumerate(archive_groups, start=1):
+        archive = archive_parts[0]
         workshop_id = archive.stem if re.fullmatch(r"\d+", archive.stem) else None
         if use_steam_title and workshop_id is None:
             raise ValueError(
@@ -232,7 +296,7 @@ def prepare_extraction_jobs(
         metadata: dict = {}
         if workshop_id:
             if progress:
-                progress(index, len(archive_paths), archive.name)
+                progress(index, len(archive_groups), archive.name)
             if workshop_id not in metadata_cache:
                 try:
                     metadata_cache[workshop_id] = fetch_steam_workshop_details(workshop_id)
@@ -277,26 +341,31 @@ def prepare_extraction_jobs(
         used_names.add(candidate.casefold())
 
         archive_rename_to = None
+        archive_rename_targets: list[Path] = []
         if rename_archives:
-            archive_rename_to = archive.with_name(f"{archive_name_stem}.zip")
-            rename_key = os.path.normcase(str(archive_rename_to.resolve())).casefold()
-            current_key = os.path.normcase(str(archive.resolve())).casefold()
-            if rename_key == current_key:
-                archive_rename_to = None
-            else:
-                suffix = 2
-                while rename_key in reserved_archive_paths or archive_rename_to.exists():
-                    archive_rename_to = archive.with_name(
-                        f"{archive_name_stem} ({suffix}).zip"
-                    )
-                    rename_key = os.path.normcase(str(archive_rename_to.resolve())).casefold()
-                    suffix += 1
-                reserved_archive_paths.add(rename_key)
+            for part in archive_parts:
+                part_match = re.fullmatch(r"(.+) \(([1-9]\d*)\)", part.stem)
+                part_suffix = f" ({part_match.group(2)})" if part_match else ""
+                target = part.with_name(f"{archive_name_stem}{part_suffix}.zip")
+                rename_key = os.path.normcase(str(target.resolve())).casefold()
+                current_key = os.path.normcase(str(part.resolve())).casefold()
+                if rename_key == current_key:
+                    archive_rename_targets.append(None)
+                elif rename_key in reserved_archive_paths or target.exists():
+                    # Keep the original name rather than risk collapsing two
+                    # numbered chunks onto an existing archive.
+                    archive_rename_targets.append(None)
+                else:
+                    reserved_archive_paths.add(rename_key)
+                    archive_rename_targets.append(target)
+            archive_rename_to = archive_rename_targets[0]
 
         jobs.append(
             ExtractionJob(
                 archive, output_root / candidate, resolved_name, metadata,
                 archive_rename_to=archive_rename_to,
+                archive_parts=archive_parts,
+                archive_rename_targets=archive_rename_targets,
             )
         )
 
@@ -360,10 +429,25 @@ def _inspect_archive(archive: zipfile.ZipFile) -> tuple[list[ZipMember], set[tup
     return members, directories
 
 
+def _manifest_root_parts(archive_path: str | os.PathLike[str]) -> tuple[str, ...]:
+    """Find wrapper components above the manifest in an archive, if any."""
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        members, _directories = _inspect_archive(archive)
+    manifest_members = [
+        member for member in members
+        if not member.is_directory and member.parts[-1].casefold() == "manifest.xml"
+    ]
+    manifest_members.sort(
+        key=lambda member: (len(member.parts), tuple(part.casefold() for part in member.parts))
+    )
+    return manifest_members[0].parts[:-1] if manifest_members else ()
+
+
 def extract_zip_recovering_folders(
     archive_path: str | os.PathLike[str],
     destination: str | os.PathLike[str],
     progress=None,
+    root_parts_override: tuple[str, ...] | None = None,
 ) -> tuple[int, int]:
     """Extract a ZIP, inferring directories from descendant member paths.
 
@@ -386,7 +470,10 @@ def extract_zip_recovering_folders(
             if not member.is_directory and member.parts[-1].casefold() == "manifest.xml"
         ]
         manifest_members.sort(key=lambda member: (len(member.parts), tuple(p.casefold() for p in member.parts)))
-        root_parts = manifest_members[0].parts[:-1] if manifest_members else ()
+        root_parts = (
+            root_parts_override if root_parts_override is not None
+            else manifest_members[0].parts[:-1] if manifest_members else ()
+        )
         selected_members = [
             member for member in members
             if member.parts[:len(root_parts)] == root_parts
@@ -450,6 +537,34 @@ def extract_zip_recovering_folders(
                 progress(written, len(files), bytes_written, total_bytes)
 
     return written, total_bytes
+
+
+def extract_archive_group(
+    archive_paths: list[Path], destination: Path, progress=None,
+) -> tuple[int, int]:
+    """Extract a base ZIP and its numbered pieces into one mod directory."""
+    if not archive_paths:
+        return 0, 0
+    if len(archive_paths) > 1:
+        known_ids = set()
+        for part in archive_paths:
+            manifest_id = manifest_from_archive(part).get("manifest_id")
+            if manifest_id:
+                known_ids.add(str(manifest_id).strip().casefold())
+        if len(known_ids) > 1:
+            raise ValueError("Manifest ID không khớp giữa các phần ZIP.")
+        root_parts = _manifest_root_parts(archive_paths[0])
+    else:
+        root_parts = None
+
+    total_files = total_bytes = 0
+    for part in archive_paths:
+        files, byte_count = extract_zip_recovering_folders(
+            part, destination, progress, root_parts_override=root_parts
+        )
+        total_files += files
+        total_bytes += byte_count
+    return total_files, total_bytes
 
 
 def find_manifest(mod_folder: Path) -> Path | None:
@@ -1398,9 +1513,12 @@ class ZipExtractorApp:
         zip_panel.pack(fill=X, pady=(0, 12))
         zip_frame = zip_panel.content
         ttk.Label(zip_frame, text="Tệp ZIP", style="Card.TLabel", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        ttk.Label(zip_frame, text="Chọn một hoặc nhiều gói mod.", style="Card.TLabel").pack(
-            anchor="w", pady=(2, 8)
-        )
+        ttk.Label(
+            zip_frame,
+            text="Chọn một hoặc nhiều gói mod. ZIP dạng xxxxx.zip, xxxxx (1).zip, … "
+                 "sẽ được ghép theo thứ tự vào cùng một mod; cần chọn đủ các phần.",
+            style="Card.TLabel", wraplength=850, justify="left",
+        ).pack(anchor="w", pady=(2, 8))
         list_frame = ttk.Frame(zip_frame, style="Card.TFrame")
         list_frame.pack(fill=X, pady=(0, 8))
         self.archive_listbox = tk.Listbox(
@@ -2294,8 +2412,16 @@ class ZipExtractorApp:
         use_steam_title = name_mode == "steam"
         use_manifest_name = name_mode == "manifest"
         rename_archives = self.rename_zip_var.get() and name_mode in {"smart", "steam", "manifest"}
+        try:
+            archive_groups = group_split_archives(archives)
+        except ValueError as exc:
+            messagebox.showerror("Thiếu phần ZIP", str(exc), parent=self.root)
+            return
         if use_steam_title:
-            invalid = [path.name for path in archives if not re.fullmatch(r"\d+", path.stem)]
+            invalid = [
+                group[0].name for group in archive_groups
+                if not re.fullmatch(r"\d+", group[0].stem)
+            ]
             if invalid:
                 messagebox.showerror(
                     "Không nhận diện được Workshop ID",
@@ -2456,9 +2582,11 @@ class ZipExtractorApp:
         renamed_archives: list[tuple[str, str]] = []
         try:
             for archive_index, job in enumerate(jobs, start=1):
+                parts = job.archive_parts or [job.archive]
+                display_archive_names = ", ".join(part.name for part in parts)
                 self.events.put((
                     "batch_status", archive_index, len(jobs),
-                    job.archive.name, job.destination.name,
+                    display_archive_names, job.destination.name,
                 ))
 
                 def report(done: int, count: int, byte_done: int, byte_total: int) -> None:
@@ -2479,11 +2607,13 @@ class ZipExtractorApp:
                             shutil.rmtree(job.destination)
                         else:
                             job.destination.unlink()
-                    files, size = extract_zip_recovering_folders(
-                        job.archive, job.destination, report
+                    files, size = extract_archive_group(
+                        parts, job.destination, report
                     )
                 except Exception as exc:
-                    raise RuntimeError(f"Lỗi ở ZIP {job.archive.name}: {exc}") from exc
+                    raise RuntimeError(
+                        f"Lỗi ở ZIP part của {display_archive_names}: {exc}"
+                    ) from exc
                 total_files += files
                 total_bytes += size
                 manifest = parse_manifest(job.destination)
@@ -2498,21 +2628,24 @@ class ZipExtractorApp:
                 except OSError as exc:
                     self.events.put((
                         "warning",
-                        f"Đã giải nén {job.archive.name} nhưng không ghi được log: {exc}",
+                        f"Đã giải nén {display_archive_names} nhưng không ghi được log: {exc}",
                     ))
 
-                if job.archive_rename_to is not None:
+                rename_targets = job.archive_rename_targets or [job.archive_rename_to]
+                for part, rename_target in zip(parts, rename_targets):
+                    if rename_target is None:
+                        continue
                     try:
-                        old_path = str(job.archive)
-                        new_path = str(job.archive_rename_to)
-                        rename_file_without_overwrite(job.archive, job.archive_rename_to)
+                        old_path = str(part)
+                        new_path = str(rename_target)
+                        rename_file_without_overwrite(part, rename_target)
                         renamed_archives.append((old_path, new_path))
                         self.events.put(("archive_renamed", old_path, new_path))
                     except OSError as exc:
                         self.events.put((
                             "warning",
-                            f"Đã giải nén {job.archive.name} nhưng không đổi được tên ZIP "
-                            f"thành {job.archive_rename_to.name}: {exc}",
+                            f"Đã giải nén {part.name} nhưng không đổi được tên ZIP "
+                            f"thành {rename_target.name}: {exc}",
                         ))
             destinations = [str(job.destination) for job in jobs]
             self.events.put((

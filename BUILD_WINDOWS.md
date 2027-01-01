@@ -12,7 +12,7 @@ Run from source with `python extract_zip_gui.py`. PyInstaller builds for the ope
 
 ## Features
 
-- Choose one or more ZIP files and a parent Mods directory. The selected Mods folder is kept after extraction and restored on the next launch.
+- Choose one or more ZIP files and a parent Mods directory. Split archives named `xxxxx.zip`, `xxxxx (1).zip`, `xxxxx (2).zip`, and so on are grouped and extracted in order into one mod folder; select the unnumbered first part and all numbered parts consecutively. The selected Mods folder is kept after extraction and restored on the next launch.
 - Smart naming is the default: for a numeric ZIP stem, try the Steam Workshop title first; otherwise use `Name` in `manifest.xml`, then fall back to the ZIP filename. Explicit Steam, Manifest, and ZIP-name modes remain available.
 - When the archive contains `manifest.xml`, the directory containing it becomes the mod root. Files at the same level and all descendants are grouped into one mod folder; wrapper directories above that root are omitted. If no manifest is found, extraction uses the ZIP root.
 - Existing destination folders can be replaced, skipped, or kept as a named copy, with an option to cancel the whole batch. Renaming the original ZIP is only done after successful extraction and never overwrites an existing file.
