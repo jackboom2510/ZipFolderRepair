@@ -5,9 +5,12 @@ from pathlib import Path
 
 from extract_zip_gui import (
     display_mod_name,
+    extract_archive_group,
     extract_zip_recovering_folders,
     filter_latin_text,
+    group_split_archives,
     parse_manifest,
+    prepare_extraction_jobs,
     scan_local_mod_directories,
     sortable_column_key,
 )
@@ -44,6 +47,49 @@ class ManifestRootExtractionTests(unittest.TestCase):
             self.assertFalse((destination / "readme.txt").exists())
             self.assertFalse((destination / "other-mod").exists())
             self.assertEqual(parse_manifest(destination)["name"], "Example")
+
+    def test_split_archives_are_grouped_in_number_order_and_merged(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = root / "12345.zip"
+            second = root / "12345 (1).zip"
+            third = root / "12345 (2).zip"
+            self.make_zip(first, {
+                "wrapper/mod/manifest.xml": "<Mod><ID>12345</ID><Name>Example</Name></Mod>",
+                "wrapper/mod/part-a.dat": b"a",
+            })
+            self.make_zip(second, {"wrapper/mod/part-b.dat": b"b"})
+            self.make_zip(third, {"wrapper/mod/part-c.dat": b"c"})
+
+            grouped = group_split_archives([third, first, second])
+            self.assertEqual(grouped, [[first, second, third]])
+            jobs = prepare_extraction_jobs(
+                [third, first, second], root / "Mods", False, use_manifest_name=True
+            )
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(jobs[0].archive_parts, [first, second, third])
+            self.assertEqual(jobs[0].destination, root / "Mods" / "Example")
+            destination = jobs[0].destination
+            files, size = extract_archive_group(jobs[0].archive_parts, destination)
+
+            self.assertEqual((files, size), (4, len(
+                "<Mod><ID>12345</ID><Name>Example</Name></Mod>".encode()
+            ) + 3))
+            self.assertEqual((destination / "part-a.dat").read_bytes(), b"a")
+            self.assertEqual((destination / "part-b.dat").read_bytes(), b"b")
+            self.assertEqual((destination / "part-c.dat").read_bytes(), b"c")
+            self.assertEqual(parse_manifest(destination)["manifest_id"], "12345")
+            self.assertFalse((destination / "wrapper").exists())
+
+    def test_split_archive_group_requires_first_and_contiguous_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(ValueError, "Thiếu file ZIP đầu tiên"):
+                group_split_archives([root / "555 (1).zip"])
+            with self.assertRaisesRegex(ValueError, "Thiếu phần ZIP số 1"):
+                group_split_archives([
+                    root / "555.zip", root / "555 (2).zip",
+                ])
 
     def test_case_insensitive_manifest_filename_is_supported(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
